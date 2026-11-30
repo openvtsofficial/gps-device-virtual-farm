@@ -70,7 +70,6 @@ function pickSettings(input = {}) {
       ? { connectionRatePerSecond: input.connectionRatePerSecond }
       : {}),
     ...(input.logDetail !== undefined ? { logDetail: input.logDetail } : {}),
-    ...(input.movementMode !== undefined ? { movementMode: input.movementMode } : {}),
     ...(input.scenarioSeed !== undefined ? { scenarioSeed: input.scenarioSeed } : {}),
     ...(input.road !== undefined ? { road: input.road } : {})
   };

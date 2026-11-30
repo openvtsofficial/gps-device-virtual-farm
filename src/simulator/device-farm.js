@@ -38,26 +38,24 @@ class DeviceFarm extends EventEmitter {
 
   start({ deferPump = false } = {}) {
     if (this.running) return this.snapshot();
-    const movingCount = movingDeviceCount(this.config.deviceCount, this.config.movingPercent);
-    let roadAssignments = null;
-    let roadRoutes = null;
-    if (this.config.movementMode === 'real-road') {
-      if (this.roadPacks.length === 0) throw new Error('Verified road route packs are required');
-      const imeis = Array.from({ length: this.config.deviceCount }, (_, index) => generateImei(index));
-      const allocation = allocateRoadFleet({
-        packs: this.roadPacks,
-        imeis,
-        movingCount,
-        seed: this.config.scenarioSeed,
-        requireContinuousMotion: this.config.road.requireEnterpriseDiversityGate,
-        restoredAssignments: this.restoredRoadStates
-      });
-      roadAssignments = allocation.assignments;
-      this.roadAllocationSummary = allocation.summary;
-      roadRoutes = new Map(this.roadPacks.flatMap((pack) => pack.routes.map((route) => [
-        `${pack.digest}:${route.id}`, route
-      ])));
+    if (!Array.isArray(this.roadPacks) || this.roadPacks.length === 0) {
+      throw new Error('Verified road route packs are required before transmission');
     }
+    const movingCount = movingDeviceCount(this.config.deviceCount, this.config.movingPercent);
+    const imeis = Array.from({ length: this.config.deviceCount }, (_, index) => generateImei(index));
+    const allocation = allocateRoadFleet({
+      packs: this.roadPacks,
+      imeis,
+      movingCount,
+      seed: this.config.scenarioSeed,
+      requireContinuousMotion: this.config.road.requireEnterpriseDiversityGate,
+      restoredAssignments: this.restoredRoadStates
+    });
+    const roadAssignments = allocation.assignments;
+    this.roadAllocationSummary = allocation.summary;
+    const roadRoutes = new Map(this.roadPacks.flatMap((pack) => pack.routes.map((route) => [
+      `${pack.digest}:${route.id}`, route
+    ])));
     this.running = true;
     this.status = 'starting';
     this.startedAt = this.now();
@@ -82,18 +80,17 @@ class DeviceFarm extends EventEmitter {
     const intervalPerConnection = 1_000 / this.config.connectionRatePerSecond;
     this.sessions = new Array(this.config.deviceCount);
     for (let index = 0; index < this.config.deviceCount; index += 1) {
+      const assignment = roadAssignments[index];
       const session = new DeviceSession({
         index,
-        total: this.config.deviceCount,
-        imei: generateImei(index),
+        imei: imeis[index],
         moving: index < movingCount,
         farm: this,
-        ...(roadAssignments ? { movementModel: new RoadMovementModel({
-          route: roadRoutes.get(`${roadAssignments[index].routePackDigest}:${roadAssignments[index].routeId}`),
-          assignment: roadAssignments[index],
-          ...(roadAssignments[index].schemaVersion === 1
-            ? { checkpoint: roadAssignments[index] } : {})
-        }) } : {}),
+        movementModel: new RoadMovementModel({
+          route: roadRoutes.get(`${assignment.routePackDigest}:${assignment.routeId}`),
+          assignment,
+          ...(assignment.schemaVersion === 1 ? { checkpoint: assignment } : {})
+        }),
         ...(this.netModule ? { netModule: this.netModule } : {})
       });
       this.sessions[index] = session;
@@ -197,7 +194,6 @@ class DeviceFarm extends EventEmitter {
   }
 
   checkpointStates() {
-    if (this.config.movementMode !== 'real-road') return [];
     return this.sessions.map((session) => session.route.checkpoint());
   }
 

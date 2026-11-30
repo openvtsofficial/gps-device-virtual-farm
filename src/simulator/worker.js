@@ -47,9 +47,8 @@ function checkpointIdentity(config) {
 }
 
 async function loadRoadContext(config, context) {
-  if (config.movementMode !== 'real-road') return {};
   if (!context || typeof context.dataDirectory !== 'string' || !path.isAbsolute(context.dataDirectory)) {
-    throw new Error('Real-road playback needs a trusted route-pack directory');
+    throw new Error('Road playback needs a trusted route-pack directory');
   }
   const store = new RoutePackStore(path.join(context.dataDirectory, 'road-routes'));
   const roadPacks = [];

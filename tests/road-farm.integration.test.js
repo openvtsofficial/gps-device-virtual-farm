@@ -134,7 +134,6 @@ function roadConfig(packDigest) {
     movingIntervalMs: 10_000,
     parkedIntervalMs: 300_000,
     heartbeatIntervalMs: 60_000,
-    movementMode: 'real-road',
     scenarioSeed: 'road-integration',
     road: { selectedRoutePackDigests: [packDigest], requireEnterpriseDiversityGate: true }
   };

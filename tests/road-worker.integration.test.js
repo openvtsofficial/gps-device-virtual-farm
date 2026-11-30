@@ -129,7 +129,7 @@ test('worker loads cached pack and resumes a moving IMEI after clean stop',
       connectTimeoutMs: 500, loginAckTimeoutMs: 500,
       movingIntervalMs: 100, parkedIntervalMs: 300_000,
       heartbeatIntervalMs: 60_000, metricsIntervalMs: 100,
-      movementMode: 'real-road', scenarioSeed,
+      scenarioSeed,
       road: { selectedRoutePackDigests: [packDigest],
         requireEnterpriseDiversityGate: true }
     };

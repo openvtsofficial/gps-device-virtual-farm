@@ -12,7 +12,6 @@
     "test": "node --test --test-concurrency=1 tests/*.test.js",
     "check": "node scripts/check-syntax.js",
     "smoke": "node scripts/smoke.js",
-    "benchmark:20k": "node scripts/benchmark-20k.js",
     "benchmark:road-20k": "node scripts/benchmark-road-20k.js",
     "benchmark:road-preparation": "node scripts/benchmark-road-preparation.js",
     "verify": "npm run check && npm test && npm run smoke",

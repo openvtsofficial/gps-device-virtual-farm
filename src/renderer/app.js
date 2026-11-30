@@ -7,7 +7,7 @@ const elements = Object.fromEntries([
   'settingsButton', 'editTargetButton', 'settingsModal', 'settingsForm',
   'closeSettingsButton', 'cancelSettingsButton', 'hostInput', 'portInput',
   'latitudeInput', 'longitudeInput', 'connectionRateInput', 'logDetailInput',
-  'movementModeInput', 'scenarioSeedInput', 'roadRadiusInput', 'roadRegionsInput', 'roadDiversityGateInput',
+  'scenarioSeedInput', 'roadRadiusInput', 'roadRegionsInput', 'roadDiversityGateInput',
   'roadControls', 'roadMaintenanceDetails', 'roadInlineStatus', 'roadInlineStatusText',
   'roadReadiness', 'roadCoverage', 'routePackSelect', 'roadSetupHelp',
   'prepareRoadButton', 'cancelPreparationButton', 'useSavedRoutesButton', 'roadSourceNote',
@@ -70,7 +70,6 @@ function applySettings(value) {
   elements.longitudeInput.value = value.baseLongitude;
   elements.connectionRateInput.value = value.connectionRatePerSecond;
   elements.logDetailInput.value = value.logDetail;
-  elements.movementModeInput.value = value.movementMode || 'synthetic';
   elements.scenarioSeedInput.value = value.scenarioSeed || 'default';
   elements.roadRadiusInput.value = value.road?.radiusKm || 50;
   elements.roadDiversityGateInput.checked = value.road?.requireEnterpriseDiversityGate !== false;
@@ -80,7 +79,6 @@ function applySettings(value) {
   elements.targetValue.textContent = `${value.host}:${value.port}`;
   calculateComposition();
   elements.roadMaintenanceDetails.hidden = true;
-  elements.roadInlineStatus.hidden = value.movementMode !== 'real-road';
   roadCoverageResult = null;
   roadCoverageError = null;
   roadSelectionValid = false;
@@ -103,7 +101,6 @@ function readSettingsForm() {
     connectionRatePerSecond: Number(elements.connectionRateInput.value),
     logDetail: elements.logDetailInput.value,
     deviceCount: clampInteger(elements.deviceCount.value, 1, 50_000, 100),
-    movementMode: elements.movementModeInput.value,
     scenarioSeed: elements.scenarioSeedInput.value.trim(),
     road: {
       ...settings.road,
@@ -118,7 +115,7 @@ function readSettingsForm() {
 function showSettings() {
   if (running || busy) return;
   elements.settingsModal.hidden = false;
-  if (settings?.movementMode === 'real-road' && !preparingRoads) refreshRoadCoverage();
+  if (!preparingRoads) refreshRoadCoverage();
   requestAnimationFrame(() => elements.hostInput.focus());
 }
 
@@ -232,9 +229,8 @@ function catalogRouteCount(packs, selectedDigests) {
 }
 
 function renderRoadPreparation() {
-  const visible = settings?.movementMode === 'real-road';
-  elements.roadPreparationPanel.hidden = !visible;
-  if (!visible) return;
+  elements.roadPreparationPanel.hidden = !settings;
+  if (!settings) return;
   const value = roadPreparation;
   const state = preparingRoads ? 'running' : value.state || 'idle';
   const stage = preparationStage(value);
@@ -462,7 +458,7 @@ function preparationResultState(status) {
 function setControls() {
   const locked = running || busy || preparingRoads;
   const roadBlocker = roadStartBlocker();
-  const fleetReady = settings?.movementMode === 'real-road' && roadBlocker === null;
+  const fleetReady = roadBlocker === null;
   const preparationStatus = roadPreparation.status;
   const needsRegionChange = roadPreparation.resumeAvailable === false &&
     ['candidates-exhausted', 'search-stalled', 'route-limit', 'geometry-limit'].includes(preparationStatus);
@@ -482,7 +478,7 @@ function setControls() {
     Math.max(0, Number(roadPreparation.savedRouteCount) || 0) === 0;
   elements.useSavedRoutesButton.disabled = preparationStopRequested;
   elements.settingsForm.querySelector('[type="submit"]').disabled = preparingRoads;
-  elements.roadStartHelp.hidden = !roadBlocker || settings?.movementMode !== 'real-road';
+  elements.roadStartHelp.hidden = !roadBlocker;
   elements.roadStartHelpText.textContent = roadBlocker || '';
   elements.openRoadSetupButton.disabled = locked;
   elements.roadSetupHelp.textContent = roadSetupInstructions();
@@ -499,24 +495,21 @@ function setControls() {
     preparationAction = 'Download roads and build routes';
   } else if ((roadPreparation.routeCount || 0) > 0) preparationAction = 'Prepare routes for this fleet';
   elements.prepareRoadButton.textContent = preparationAction;
-  if (settings?.movementMode === 'real-road') {
-    const status = preparingRoads ? 'preparing'
-      : roadCoverageError ? 'blocked'
-        : !roadCoverageResult ? 'checking' : roadBlocker ? 'blocked' : 'ready';
-    elements.roadInlineStatus.className = `road-inline-status ${status}`;
-    elements.roadInlineStatusText.textContent = {
-      preparing: preparationStopRequested ? 'Saving routes before pause…' : 'Preparing local road routes…',
-      checking: 'Checking local roads…',
-      blocked: roadCoverageError ? 'Road data check failed' : 'Road routes need attention',
-      ready: 'Ready to transmit with saved routes'
-    }[status];
-  }
+  const status = preparingRoads ? 'preparing'
+    : roadCoverageError ? 'blocked'
+      : !roadCoverageResult ? 'checking' : roadBlocker ? 'blocked' : 'ready';
+  elements.roadInlineStatus.className = `road-inline-status ${status}`;
+  elements.roadInlineStatusText.textContent = {
+    preparing: preparationStopRequested ? 'Saving routes before pause…' : 'Preparing local road routes…',
+    checking: 'Checking local roads…',
+    blocked: roadCoverageError ? 'Road data check failed' : 'Road routes need attention',
+    ready: 'Ready to transmit with saved routes'
+  }[status];
   renderRoadPreparation();
 }
 
 function roadStartBlocker() {
-  if (settings?.movementMode !== 'real-road') return null;
-  const selected = settings.road?.selectedRoutePackDigests || [];
+  const selected = settings?.road?.selectedRoutePackDigests || [];
   if (selected.length === 0) return 'Select saved route packs for this fleet, or prepare routes from your chosen region.';
   if (roadCoverageError) return `Route library check failed: ${roadCoverageError}`;
   if (!roadCoverageResult) return 'Checking selected road routes before starting…';
@@ -540,8 +533,7 @@ function roadStartBlocker() {
 }
 
 function roadSetupInstructions() {
-  if (settings?.movementMode !== 'real-road') return '';
-  const selected = settings.road?.selectedRoutePackDigests || [];
+  const selected = settings?.road?.selectedRoutePackDigests || [];
   if (selected.length > 0) return roadStartBlocker() || 'Verified route packs selected. Ready to transmit; you can add routes later.';
   if (roadPackInventory === null) return 'Checking the local route library…';
   if (roadPackInventory.some((pack) => pack.integrity !== 'corrupt')) {
@@ -624,9 +616,7 @@ async function refreshRoadCoverage() {
 
 function scheduleRoadCoverageRefresh() {
   clearTimeout(roadCoverageTimer);
-  if (settings?.movementMode === 'real-road') {
-    roadCoverageTimer = setTimeout(refreshRoadCoverage, 350);
-  }
+  roadCoverageTimer = setTimeout(refreshRoadCoverage, 350);
 }
 
 async function selectRoadPacks() {
@@ -657,8 +647,7 @@ async function prepareRoadRoutes() {
   try {
     const form = readSettingsForm();
     const savedRegions = settings.road?.regionMode === 'multi' ? settings.road.regions : [];
-    if (form.movementMode !== settings.movementMode ||
-        form.baseLatitude !== settings.baseLatitude ||
+    if (form.baseLatitude !== settings.baseLatitude ||
         form.baseLongitude !== settings.baseLongitude ||
         form.road.radiusKm !== settings.road?.radiusKm ||
         form.road.regionMode !== settings.road?.regionMode ||
@@ -920,12 +909,10 @@ function clampInteger(value, minimum, maximum, fallback) {
 
 elements.deviceCount.addEventListener('input', () => {
   calculateComposition();
-  if (settings?.movementMode === 'real-road') {
-    roadCoverageResult = null;
-    roadSelectionValid = false;
-    setControls();
-    scheduleRoadCoverageRefresh();
-  }
+  roadCoverageResult = null;
+  roadSelectionValid = false;
+  setControls();
+  scheduleRoadCoverageRefresh();
 });
 elements.settingsButton.addEventListener('click', showSettings);
 elements.editTargetButton.addEventListener('click', showSettings);
@@ -939,9 +926,7 @@ elements.settingsForm.addEventListener('submit', async (event) => {
   if (preparingRoads) return;
   try {
     const next = readSettingsForm();
-    if (settings.movementMode !== 'real-road' && next.movementMode === 'real-road' &&
-        !window.confirm('Starting real-road mode places devices on verified cached roads. Their previous synthetic positions cannot be carried onto those roads. Continue?')) return;
-    if (settings.movementMode === 'real-road' && settings.scenarioSeed !== next.scenarioSeed &&
+    if (settings.scenarioSeed !== next.scenarioSeed &&
         !window.confirm('Changing the scenario seed starts fresh road positions for the same IMEIs. Continue?')) return;
     settings = await api.saveSettings(next);
     elements.targetValue.textContent = `${settings.host}:${settings.port}`;

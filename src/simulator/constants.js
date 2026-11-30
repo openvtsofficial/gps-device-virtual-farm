@@ -18,7 +18,6 @@ const DEFAULT_CONFIG = Object.freeze({
   reconnectMaxMs: 30_000,
   metricsIntervalMs: 1_000,
   logDetail: 'summary',
-  movementMode: 'synthetic',
   scenarioSeed: 'default',
   road: {
     regionMode: 'single',

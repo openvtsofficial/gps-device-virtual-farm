@@ -7,8 +7,8 @@ The build is considered functionally ready when all of the following are true:
 3. At least 25% of the requested devices are classified as moving.
 4. Every device uses an independent persistent TCP socket.
 5. A device sends GT06 login before heartbeat or location and becomes Online only after a valid login acknowledgement.
-6. Moving positions maintain continuity and use elapsed time, speed and heading consistently.
-7. Parked positions remain fixed with speed zero.
+6. Moving positions follow verified local road geometry and use elapsed time, speed and heading consistently.
+7. Parked positions remain fixed on verified local road geometry with speed zero.
 8. Moving and parked location schedules are 10 seconds and 5 minutes respectively.
 9. Split, combined and malformed server frames cannot corrupt the receive parser.
 10. Failed connections reconnect with bounded exponential backoff and jitter.

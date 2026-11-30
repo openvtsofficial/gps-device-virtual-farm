@@ -10,7 +10,7 @@ const {
   buildLogin,
   parseServerCommand
 } = require('./gt06');
-const { RouteModel, fnv1a } = require('./geo');
+const { fnv1a } = require('./geo');
 
 const SessionState = Object.freeze({
   PENDING: 'PENDING',
@@ -22,7 +22,10 @@ const SessionState = Object.freeze({
 });
 
 class DeviceSession {
-  constructor({ index, total, imei, moving, farm, netModule = net, movementModel = null }) {
+  constructor({ index, imei, moving, farm, netModule = net, movementModel }) {
+    if (!movementModel || typeof movementModel.proposePoint !== 'function') {
+      throw new Error('A verified road movement model is required for every device');
+    }
     this.index = index;
     this.imei = imei;
     this.moving = moving;
@@ -46,14 +49,7 @@ class DeviceSession {
     this.backpressured = false;
     this.disposed = false;
     this.hash = fnv1a(imei);
-    this.route = movementModel || new RouteModel({
-      index,
-      total,
-      imei,
-      baseLatitude: this.config.baseLatitude,
-      baseLongitude: this.config.baseLongitude,
-      moving
-    });
+    this.route = movementModel;
   }
 
   schedule(at) {
@@ -164,19 +160,13 @@ class DeviceSession {
     }
 
     if (now >= this.nextLocationAt) {
-      if (typeof this.route.proposePoint === 'function') {
-        const proposal = this.route.proposePoint(now, performance.now());
-        const location = buildLocation(this.#nextSerial(), proposal.gpsPoint);
-        if (this.#writePacket('location', location)) {
-          // A false return from socket.write means queued under backpressure;
-          // only an exception or missing socket prevents this commit.
-          this.route.commitQueuedPoint(proposal.nextStateToken);
-        } else return;
-      } else {
-        const point = this.route.nextPoint(now);
-        const location = buildLocation(this.#nextSerial(), point);
-        if (!this.#writePacket('location', location)) return;
-      }
+      const proposal = this.route.proposePoint(now, performance.now());
+      const location = buildLocation(this.#nextSerial(), proposal.gpsPoint);
+      if (this.#writePacket('location', location)) {
+        // A false return from socket.write means queued under backpressure;
+        // only an exception or missing socket prevents this commit.
+        this.route.commitQueuedPoint(proposal.nextStateToken);
+      } else return;
       this.nextLocationAt = now + (
         this.moving ? this.config.movingIntervalMs : this.config.parkedIntervalMs
       );

@@ -108,16 +108,12 @@ function validateConfig(input = {}) {
   const logDetail = merged.logDetail === 'detailed' ? 'detailed' : 'summary';
   const baseLatitude = requireFinite(merged.baseLatitude, 'Base latitude', -90, 90);
   const baseLongitude = requireFinite(merged.baseLongitude, 'Base longitude', -180, 180);
-  const movementMode = merged.movementMode ?? 'synthetic';
-  if (movementMode !== 'synthetic' && movementMode !== 'real-road') {
-    throw new Error('Movement mode must be synthetic or real-road');
-  }
   const scenarioSeed = merged.scenarioSeed ?? 'default';
   if (typeof scenarioSeed !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(scenarioSeed)) {
     throw new Error('Scenario seed must contain 1–64 letters, numbers, dots, underscores or hyphens');
   }
   const road = normalizeRoad(merged.road, baseLatitude, baseLongitude);
-  if (movementMode === 'real-road') validateRegions(road.regions);
+  validateRegions(road.regions);
 
   return {
     host: normalizeHost(merged.host),
@@ -152,7 +148,6 @@ function validateConfig(input = {}) {
     reconnectMaxMs: requireInteger(merged.reconnectMaxMs, 'Reconnect maximum', 100, 600_000),
     metricsIntervalMs: requireInteger(merged.metricsIntervalMs, 'Metrics interval', 100, 60_000),
     logDetail,
-    movementMode,
     scenarioSeed,
     road
   };
@@ -167,7 +162,6 @@ function publicSettings(config) {
     baseLongitude: config.baseLongitude,
     connectionRatePerSecond: config.connectionRatePerSecond,
     logDetail: config.logDetail,
-    movementMode: config.movementMode,
     scenarioSeed: config.scenarioSeed,
     road: config.road
   };

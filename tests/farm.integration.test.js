@@ -5,6 +5,47 @@ const assert = require('node:assert/strict');
 const net = require('node:net');
 const { DeviceFarm } = require('../src/simulator/device-farm');
 const { FrameDecoder, buildAck, decodeImeiBcd } = require('../src/simulator/gt06');
+const { coordinatesDigest, distanceMeters } = require('../src/road/route-validator');
+
+function fixtureRoute(id, latitude, longitude) {
+  // A closed, validated geometry fixture. Its coordinates do not assert a
+  // public road; it stands in for a verified cached route during playback.
+  const span = 0.02;
+  const points = [
+    { latitude, longitude },
+    { latitude, longitude: longitude + span },
+    { latitude: latitude + span, longitude: longitude + span },
+    { latitude: latitude + span, longitude },
+    { latitude, longitude }
+  ];
+  const cumulativeMeters = [0];
+  for (let index = 1; index < points.length; index += 1) {
+    cumulativeMeters.push(cumulativeMeters.at(-1) +
+      distanceMeters(points[index - 1], points[index]));
+  }
+  return {
+    id,
+    regionId: 'default',
+    family: 'urban',
+    closedLoop: true,
+    points,
+    cumulativeMeters,
+    lengthMeters: cumulativeMeters.at(-1),
+    digest: coordinatesDigest(points),
+    parkedAnchors: [0, 2]
+  };
+}
+
+function fixturePack() {
+  return {
+    digest: 'f'.repeat(64),
+    region: { id: 'default', centerLatitude: 28.62, centerLongitude: 77.22,
+      radiusKm: 50, fleetWeight: 1 },
+    provider: { id: 'test-fixture', costing: 'auto' },
+    routes: [fixtureRoute('route-a', 28.60, 77.20), fixtureRoute('route-b', 28.64, 77.24)],
+    parkedAnchors: []
+  };
+}
 
 async function createGt06Server({ acknowledgeLogin = true } = {}) {
   const received = {
@@ -85,7 +126,7 @@ async function waitFor(predicate, timeoutMs = 5_000) {
 
 test('farm completes real TCP login and scheduled location flow', async (t) => {
   const mock = await createGt06Server();
-  const farm = new DeviceFarm(testConfig(mock.port));
+  const farm = new DeviceFarm(testConfig(mock.port), { roadPacks: [fixturePack()] });
   t.after(async () => {
     await farm.stop();
     await mock.close();
@@ -110,7 +151,8 @@ test('farm completes real TCP login and scheduled location flow', async (t) => {
 
 test('farm does not mark a device online without a login ACK', async (t) => {
   const mock = await createGt06Server({ acknowledgeLogin: false });
-  const farm = new DeviceFarm(testConfig(mock.port, { deviceCount: 1 }));
+  const farm = new DeviceFarm(testConfig(mock.port, { deviceCount: 1 }),
+    { roadPacks: [fixturePack()] });
   t.after(async () => {
     await farm.stop();
     await mock.close();

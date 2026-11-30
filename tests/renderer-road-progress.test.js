@@ -42,7 +42,7 @@ function rendererHarness() {
   context.testSettings = {
     host: '127.0.0.1', port: 7510, baseLatitude: 28.6139,
     baseLongitude: 77.209, connectionRatePerSecond: 100,
-    logDetail: 'summary', movementMode: 'real-road',
+    logDetail: 'summary',
     scenarioSeed: 'test', deviceCount: 3000,
     road: { radiusKm: 50, regionMode: 'single', regions: [],
       selectedRoutePackDigests: [], requireEnterpriseDiversityGate: true }

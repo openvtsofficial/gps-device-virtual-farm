@@ -176,26 +176,23 @@ function registerIpc() {
     simulatorStartPending = true;
     try {
       const config = createRuntimeConfig(input || {});
-      let roadContext = null;
-      if (config.movementMode === 'real-road') {
-        const packs = await loadSelectedRoadPacks(config);
-        const coverage = roadCoverage(config, packs);
-        if (coverage.regions.some((region) => region.capacity < region.requestedMoving)) {
-          throw new Error(`Real-road route capacity is insufficient: ${coverage.deficits.join(' | ')}`);
-        }
-        if (coverage.parkedPositionCapacity < coverage.requestedParked ||
-            coverage.regions.some((region) =>
-              region.requestedParked > region.parkedPositionCapacity)) {
-          throw new Error(`Real-road parked positions with a 50 m gap are insufficient: ${coverage.deficits.join(' | ')}`);
-        }
-        if (config.road.requireEnterpriseDiversityGate && !coverage.ready) {
-          throw new Error(`Real-road coverage is not ready: ${coverage.deficits.join(' | ')}`);
-        }
-        if (!coverage.ready) log({ timestamp: new Date().toISOString(), level: 'warn',
-          source: 'Road coverage', message: 'Reduced-diversity override selected',
-          details: { deficits: coverage.deficits } });
-        roadContext = { dataDirectory: app.getPath('userData') };
+      const packs = await loadSelectedRoadPacks(config);
+      const coverage = roadCoverage(config, packs);
+      if (coverage.regions.some((region) => region.capacity < region.requestedMoving)) {
+        throw new Error(`Route capacity is insufficient: ${coverage.deficits.join(' | ')}`);
       }
+      if (coverage.parkedPositionCapacity < coverage.requestedParked ||
+          coverage.regions.some((region) =>
+            region.requestedParked > region.parkedPositionCapacity)) {
+        throw new Error(`Parked road positions with a 50 m gap are insufficient: ${coverage.deficits.join(' | ')}`);
+      }
+      if (config.road.requireEnterpriseDiversityGate && !coverage.ready) {
+        throw new Error(`Road coverage is not ready: ${coverage.deficits.join(' | ')}`);
+      }
+      if (!coverage.ready) log({ timestamp: new Date().toISOString(), level: 'warn',
+        source: 'Road coverage', message: 'Reduced-diversity override selected',
+        details: { deficits: coverage.deficits } });
+      const roadContext = { dataDirectory: app.getPath('userData') };
       await settingsStore.save(publicSettings(config));
       emitToRenderer('simulator:state', { status: 'starting' });
       const metrics = await simulator.start(config, roadContext);

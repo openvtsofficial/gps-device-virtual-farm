@@ -85,7 +85,7 @@
             </div>
           </div>
 
-          <div id="roadInlineStatus" class="road-inline-status" role="status" aria-live="polite" hidden>
+          <div id="roadInlineStatus" class="road-inline-status" role="status" aria-live="polite">
             <span class="road-inline-dot" aria-hidden="true"></span>
             <span id="roadInlineStatusText">Checking local roads…</span>
             <button id="prepareRoadButton" class="text-button" type="button">Prepare road routes</button>
@@ -152,7 +152,7 @@
             </button>
           </div>
           <div id="roadStartHelp" class="road-start-help" hidden>
-            <span id="roadStartHelpText">Choose a verified route pack to start real-road transmission.</span>
+            <span id="roadStartHelpText">Prepare and select verified route packs to start transmission.</span>
             <button id="openRoadSetupButton" class="text-button" type="button">Open road settings</button>
           </div>
 
@@ -281,16 +281,9 @@
               <input id="longitudeInput" type="number" min="-180" max="180" step="0.000001" required>
             </label>
           </div>
-          <p class="form-help">This point centers synthetic routes, or the single-region route library in real-road mode.</p>
+          <p class="form-help">This point centers the single-region route library. Vehicles are played only on verified local road geometry.</p>
           <div class="form-divider"></div>
           <div class="form-grid">
-            <label>
-              <span>Movement mode</span>
-              <select id="movementModeInput">
-                <option value="synthetic">Synthetic (default)</option>
-                <option value="real-road">Real roads from local route packs</option>
-              </select>
-            </label>
             <label>
               <span>Scenario seed</span>
               <input id="scenarioSeedInput" type="text" maxlength="64" autocomplete="off" spellcheck="false" required>

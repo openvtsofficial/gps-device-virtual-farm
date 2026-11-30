@@ -610,7 +610,7 @@ test('road farm streams cached positions through in-memory GT06 ACK transport', 
   const selectedPack = pack('default', 1, [selectedRoute]);
   selectedPack.digest = 'a'.repeat(64);
   const config = {
-    deviceCount: 4, movingPercent: 25, movementMode: 'real-road',
+    deviceCount: 4, movingPercent: 25,
     road: { regionMode: 'single', radiusKm: 50,
       selectedRoutePackDigests: [selectedPack.digest], requireEnterpriseDiversityGate: false }
   };

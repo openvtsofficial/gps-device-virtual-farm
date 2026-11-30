@@ -43,16 +43,20 @@ function parseSeconds(args) {
 function fixtureRoute(index) {
   const row = Math.floor(index / 20);
   const column = index % 20;
-  const latitude = 28.4 + row * 0.03;
-  const longitude = 76.9 + column * 0.03;
-  const span = 0.014;
-  const points = [
-    { latitude, longitude },
-    { latitude, longitude: longitude + span },
-    { latitude: latitude + span, longitude: longitude + span },
-    { latitude: latitude + span, longitude },
-    { latitude, longitude }
-  ];
+  // Grid spacing exceeds the route span so fixture loops stay physically
+  // distinct. Each side is subdivided into many vertices, like real road
+  // geometry, so the loop can host enough 50 m-separated parked positions.
+  const latitude = 28.4 + row * 0.05;
+  const longitude = 76.9 + column * 0.05;
+  const span = 0.04;
+  const steps = 40;
+  const step = span / steps;
+  const points = [];
+  for (let i = 0; i < steps; i += 1) points.push({ latitude, longitude: longitude + i * step });
+  for (let i = 0; i < steps; i += 1) points.push({ latitude: latitude + i * step, longitude: longitude + span });
+  for (let i = 0; i < steps; i += 1) points.push({ latitude: latitude + span, longitude: longitude + span - i * step });
+  for (let i = 0; i < steps; i += 1) points.push({ latitude: latitude + span - i * step, longitude });
+  points.push({ latitude, longitude });
   const cumulativeMeters = [0];
   for (let point = 1; point < points.length; point += 1) {
     cumulativeMeters.push(cumulativeMeters.at(-1) +
@@ -174,7 +178,6 @@ async function main() {
     parkedIntervalMs: 5 * 60_000,
     heartbeatIntervalMs: 60_000,
     connectionRatePerSecond: RAMP_RATE_PER_SECOND,
-    movementMode: 'real-road',
     scenarioSeed: 'fixture-road-20k',
     road: {
       selectedRoutePackDigests: [pack.digest],
