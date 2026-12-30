@@ -18,6 +18,7 @@ function rendererHarness() {
     previousElementSibling: { textContent: '' },
     addEventListener(type, callback) { this.listeners[type] = callback; },
     setAttribute() {}, removeAttribute() {},
+    showModal() { this.open = true; }, close() { this.open = false; },
     querySelector() { return createElement(); },
     replaceChildren() {}, append() {}, focus() { this.focused = true; }
   });
@@ -30,7 +31,7 @@ function rendererHarness() {
   };
   const api = {
     onMetrics() {}, onLog() {}, onState() {}, onWindowMaximized() {},
-    onRoadPreparationProgress() {},
+    onRoadPreparationProgress(callback) { this.progress = callback; },
     getRoadCoverage: () => new Promise(() => {}),
     getSettings: () => new Promise((resolve) => { loadInitialSettings = resolve; }),
     getAppInfo: async () => ({ version: 'test' })
@@ -447,4 +448,133 @@ test('optional route mix requires regional trips only when at least one radius e
     settings.road.regions = [{radiusKm: 5}, {radiusKm: 15}]; renderRoadPreparation();`, context);
   assert.match(element('roadPreparationMix').textContent, /regional 0\/300/);
   assert.doesNotMatch(element('roadPreparationMix').textContent, /Intercity/);
+});
+
+test('the transfer panel labels estimates, hides stale speed and supports pause, resume and stop', async (t) => {
+  const { context, element, api } = settingsHarness(t, { mode: 'real-road' });
+  let finish;
+  const event = { state: 'running', stage: 'download', phase: 'download', canPause: true,
+    elapsedMs: 12000, preferRegional: true, transfer: { bytes: 2500, totalBytes: 10000,
+      bytesPerSecond: 250, etaMs: 30000, resumable: true } };
+  api.prepareRoadRoutes = () => new Promise((resolve) => { finish = resolve; });
+  api.pausePreparation = async () => api.progress({ ...event, state: 'paused' });
+  api.resumePreparation = async () => api.progress(event);
+  api.cancelPreparation = async (mode) => {
+    assert.equal(mode, 'stop');
+    finish({ status: 'stopped', packDigests: [] });
+  };
+  const job = vm.runInContext('prepareRoadRoutes({ preferRegional: true })', context);
+  api.progress(event);
+  assert.equal(element('roadStageProgressValue').textContent, '25%');
+  assert.equal(element('roadStageBar').style.width, '25%');
+  assert.equal(element('downloadElapsed').textContent, '00:00:12');
+  assert.equal(element('downloadEta').textContent, '≈30 sec');
+  assert.equal(element('downloadSpeed').textContent, '250 B/s');
+  await element('pauseRoadButton').listeners.click();
+  assert.equal(element('pauseRoadButton').textContent, 'Resume');
+  assert.equal(element('downloadSpeed').textContent, '—');
+  assert.equal(element('downloadEta').textContent, '—');
+  await element('pauseRoadButton').listeners.click();
+  assert.equal(element('pauseRoadButton').textContent, 'Pause');
+  vm.runInContext('progressUpdatedAt -= 16000; renderRoadPreparation()', context);
+  assert.equal(element('downloadEta').textContent, '—');
+  assert.equal(element('downloadSpeed').textContent, '—');
+  await element('stopRoadButton').listeners.click();
+  await job;
+  assert.equal(element('prepareRoadButton').textContent, 'Resume preparation');
+  assert.equal(element('roadStageProgress').hidden, false);
+  assert.match(element('preparationProgress').textContent, /partial map is saved/);
+  let options;
+  api.prepareRoadRoutes = async (value) => {
+    options = value;
+    return { status: 'canceled', resumeAvailable: false };
+  };
+  await element('prepareRoadButton').listeners.click();
+  assert.equal(options.preferRegional, true);
+  assert.equal(options.stopAtUsableRouteCount, true);
+  assert.equal(element('prepareRoadButton').textContent, 'Start preparation');
+});
+
+test('an unknown or exceeded size never invents 100% and Cancel preserves the selected pack', async (t) => {
+  const { context, element, api } = settingsHarness(t, { mode: 'real-road', selected: ['pack-a'] });
+  let finish;
+  api.prepareRoadRoutes = () => new Promise((resolve) => { finish = resolve; });
+  api.selectRoutePack = () => assert.fail('Cancel replaced an active pack');
+  api.cancelPreparation = async (mode) => {
+    assert.equal(mode, 'cancel');
+    finish({ status: 'canceled', resumeAvailable: false, packDigests: ['pack-b'] });
+  };
+  const job = vm.runInContext('prepareRoadRoutes()', context);
+  const progress = (transfer) => api.progress({ phase: 'download', stage: 'download', transfer });
+  progress({ bytes: 20 });
+  assert.equal(element('roadStageProgressValue').textContent, 'Size unknown');
+  progress({ bytes: 2500, estimatedTotalBytes: 10000, decoded: true });
+  assert.equal(element('roadStageProgressValue').textContent, '≈25%');
+  assert.match(element('roadStageProgressLabel').textContent, /Uncompressed/);
+  progress({ bytes: 11000, estimatedTotalBytes: 10000, decoded: true });
+  assert.equal(element('roadStageProgressValue').textContent, 'Estimate exceeded');
+  assert.equal(element('roadStageProgress').dataset.indeterminate, 'true');
+  await element('cancelPreparationButton').listeners.click();
+  await job;
+  assert.equal(element('startButton').disabled, false);
+  assert.equal(vm.runInContext('roadPreparation.transfer', context), undefined);
+});
+
+function sampleRoadStorage() {
+  return { bytes: 10240, files: 4, freeBytes: 1024 ** 3, areas: [
+    { centerLatitude: 28.6, centerLongitude: 77.2, radiusKm: 5, routeCount: 41, graphReady: true }
+  ], downloads: { bytes: 4096, files: 1 }, maps: { bytes: 4096, files: 1 },
+  routes: { bytes: 1024, files: 1 }, checkpoints: { bytes: 1024, files: 1 } };
+}
+
+test('storage is on demand in synthetic mode, honors Keep data and stays locked while active', async (t) => {
+  const { context, element, api } = settingsHarness(t);
+  let reads = 0;
+  let clears = 0;
+  api.getRoadStorage = async () => { reads++; return sampleRoadStorage(); };
+  api.clearRoadStorage = async (scope) => {
+    assert.equal(scope, 'downloads');
+    clears++;
+    return { canceled: true, storage: sampleRoadStorage() };
+  };
+  vm.runInContext('applySettings(testSettings)', context);
+  assert.equal(reads, 0);
+  await element('settingsStorageButton').listeners.click();
+  assert.equal(element('roadStorageDialog').open, true);
+  assert.equal(element('storageUsed').textContent, '10.0 KB');
+  assert.equal(element('storageFree').textContent, '1.00 GB free on disk');
+  assert.equal(element('clearDownloadsButton').disabled, false);
+  await element('clearDownloadsButton').listeners.click();
+  assert.match(element('storageFeedback').textContent, /kept/);
+  for (const active of ['running', 'preparingRoads']) {
+    vm.runInContext(`${active} = true; setControls()`, context);
+    assert.equal(element('clearAllRoadsButton').disabled, true);
+    await element('clearDownloadsButton').listeners.click();
+    assert.equal(clears, 1);
+    vm.runInContext(`${active} = false; setControls()`, context);
+  }
+  element('closeStorageButton').listeners.click();
+  assert.equal(element('roadStorageDialog').open, false);
+});
+
+test('clear all refreshes readiness, preserves unsaved input and never triggers a download', async (t) => {
+  const { context, element, api, builds } = settingsHarness(t, { mode: 'real-road', selected: ['pack-a'] });
+  api.getRoadStorage = async () => sampleRoadStorage();
+  await vm.runInContext('refreshRoadCoverage()', context);
+  assert.equal(element('startButton').disabled, false);
+  element('roadRadiusInput').value = '37';
+  await element('manageRoadStorageButton').listeners.click();
+  api.clearRoadStorage = async (scope) => {
+    assert.equal(scope, 'all');
+    const storage = { ...sampleRoadStorage(), files: 0, bytes: 0, areas: [] };
+    for (const key of ['maps', 'downloads', 'routes', 'checkpoints']) storage[key] = { bytes: 0, files: 0 };
+    context.testSettings.road.selectedRoutePackDigests = [];
+    return { storage, settings: context.testSettings };
+  };
+  await element('clearAllRoadsButton').listeners.click();
+  assert.equal(element('storageUsed').textContent, '0 B');
+  assert.equal(element('clearAllRoadsButton').disabled, true);
+  assert.equal(element('startButton').disabled, true);
+  assert.equal(element('roadRadiusInput').value, '37');
+  assert.equal(builds.length, 0);
 });

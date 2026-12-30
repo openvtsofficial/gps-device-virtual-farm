@@ -150,6 +150,8 @@ test('bundled graph manager downloads, clips, merges, and caches a multi-extract
   const parent = { id: 'asia/india', name: 'India',
     url: 'https://download.geofabrik.de/asia/india-latest.osm.pbf' };
   const actions = [];
+  const events = [];
+  const waitWhilePaused = async () => {};
   const dependencies = {
     ...paths,
     probeRuntime: async () => {},
@@ -163,8 +165,10 @@ test('bundled graph manager downloads, clips, merges, and caches a multi-extract
       actions.push(`snapshot:${path.basename(sourcePath)}`);
       return '2026-10-14T00:00:00Z';
     },
-    downloadExtract: async (url, destination) => {
+    downloadExtract: async (url, destination, options) => {
       actions.push(`download:${url}`);
+      if (options.waitWhilePaused) assert.equal(options.waitWhilePaused, waitWhilePaused);
+      options.onProgress({ phase: 'download', bytes: 0, totalBytes: 2048, canPause: true });
       await fs.mkdir(path.dirname(destination), { recursive: true });
       const contents = Buffer.alloc(2048, url.includes('central') ? 0x63 : 0x6e);
       await fs.writeFile(destination, contents);
@@ -195,8 +199,12 @@ test('bundled graph manager downloads, clips, merges, and caches a multi-extract
     }
   };
   const manager = new BundledGraphManager(dependencies);
-  const health = await manager.ensureGraphs([region]);
+  const health = await manager.ensureGraphs([region], { waitWhilePaused, onProgress: (event) => events.push(event) });
   assert.equal(health.ready, true);
+  assert.deepEqual(events.filter((event) => event.phase === 'download')
+    .map(({ sourceIndex, sourceCount, extractName, canPause, totalBytes }) =>
+      [sourceIndex, sourceCount, extractName, canPause, totalBytes]),
+  [[1, 2, central.name, true, 2048], [2, 2, northern.name, true, 2048]]);
   assert.equal(actions.filter((action) => action.startsWith('download:')).length, 2);
   assert.equal(actions.filter((action) => action.startsWith('clip:')).length, 2);
   assert.equal(actions.filter((action) => action.startsWith('snapshot:')).length, 2);

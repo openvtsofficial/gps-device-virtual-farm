@@ -141,7 +141,7 @@ class RoutePreparationCoordinator {
     }
   }
 
-  async prepare({ regions, seed = 'road-v2', maxRequests = 30, signal, onProgress,
+  async prepare({ regions, seed = 'road-v2', maxRequests = 30, signal, onProgress, waitWhilePaused,
     requestedMoving = 0, requestedParked = 0, actionId = randomUUID(), requireContinuousMotion = false,
     targetRouteCount = 0, stopAtUsableRouteCount = false, provider = this.provider } = {}) {
     const normalized = validateRegions(regions);
@@ -469,6 +469,7 @@ class RoutePreparationCoordinator {
             break;
           }
           try {
+            await waitWhilePaused?.();
             response = await provider.fetchRoute(candidate, { signal, actionId });
             attempts += 1;
             regionAttempts.set(item.region.id, (regionAttempts.get(item.region.id) || 0) + 1);
@@ -542,6 +543,7 @@ class RoutePreparationCoordinator {
               let roadClassSummary;
               for (let call = 1; call <= LOCAL_RETRY_DELAYS_MS.length + 1; call += 1) {
                 try {
+                  await waitWhilePaused?.();
                   roadClassSummary = await provider.fetchRoadClasses(entry.sourceResponse, { signal });
                   break;
                 } catch (error) {
@@ -579,7 +581,9 @@ class RoutePreparationCoordinator {
           }
           let currentHealth;
           try {
+            await waitWhilePaused?.();
             currentHealth = await provider.health({ signal });
+            await waitWhilePaused?.();
           } catch (error) {
             status = error.name === 'AbortError' ? 'canceled' : 'provider-unavailable';
             notify({ phase: 'blocked', reason: status, attempts, coverage });
@@ -663,6 +667,7 @@ class RoutePreparationCoordinator {
     if (pendingRejectedCount > 0) await persistAttempted();
     if (status === 'request-limit' && usableMilestoneEnabled && usableNow()) status = readiness();
     if (status === 'incomplete' && maxRequests > 0 && attempts >= maxRequests) status = 'request-limit';
+    if (signal?.aborted) status = 'canceled';
     return { status, packDigests: getPacks().map((pack) => pack.digest), coverage,
       routeCount: countRoutes(), savedRouteCount: countSavedRoutes(), targetRouteCount,
       minimumUsableRouteCount,

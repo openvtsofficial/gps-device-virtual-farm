@@ -24,13 +24,27 @@ For regional builds, the app searches the Geofabrik index for a covering extract
 
 The map cache and route packs live in the app's user-data directory. The app verifies cached PBF files with SHA-256 before rebuilding a graph, and verifies route manifests and geometry before playback. Previously built graphs and route packs can be reused offline. They reflect the date of the downloaded map.
 
+## Download progress and controls
+
+The three stages cover map download, graph building and route verification. Download progress, speed and remaining time refer to the current file. The elapsed timer excludes pauses. When Overpass omits the uncompressed size, **≈** marks an estimate based on the search area. A 5 km sample in Delhi was about 10 MiB of XML. Density varies, so the app switches to received bytes if the estimate is exceeded. Compressed maps and built graphs occupy different amounts of disk space.
+
+- **Pause** and **Resume** hold the current download or route checks in this session. A route check may finish its current operation. Pause is unavailable while waiting for response headers or running native graph tools. A server can close a long-idle connection.
+- **Stop** ends the job and keeps completed files and verified routes. For a regional file with a known length and a dated source or strong ETag, the app can save the partial file. **Resume preparation** checks its contents and requests the remaining bytes. If the server supplies a new copy, the app starts the file over. Compact Overpass requests generate fresh data after Stop.
+- **Cancel** ends the job and discards the active partial file. Completed maps and previously verified routes remain on disk. **Stop & check routes** checks the saved pack against the current fleet.
+
+## Offline storage
+
+Open **Manage** on the real roads panel or **Offline road data** in Settings. The totals include all areas and older route generations. The area list shows recent maps and the largest sampled route pack per area. Use **Manage** to refresh the on-disk snapshot during a transfer.
+
+Cleanup requires an idle simulator and a separate confirmation. **Clear downloads** removes source files and incomplete transfers. **Clear maps** also removes built road graphs. Both keep verified routes and vehicle positions. **Clear all** removes all of those files, route selections and saved road positions. Simulator settings and unrelated files are preserved. The next road run needs new preparation.
+
 ## Fleet coverage and recovery
 
 - The initial build tries closed driving tours near the center and in surrounding zones. The first route-count check scales with moving vehicles and region weights. Readiness also depends on route length, spatial overlap, zone coverage and enough stationary positions at least 50 m apart. For 100 devices the default check starts at three distinct loops and must support 25 moving and 75 parked devices.
 - Leave the diversity check enabled for continuous movement. Relaxing it permits fewer distinct routes and trips that eventually park. Hard moving and parking capacity checks still apply. If capacity is insufficient, add routes, adjust the region or reduce the fleet size. A road preparation error never switches a vehicle to synthetic movement.
 - A JSON array can define up to eight regions instead of the base coordinates. Each entry needs `id`, `centerLatitude`, `centerLongitude`, `radiusKm` and `fleetWeight`. Weights must total 1.
 - The optional expansion aims for 2,000 routes with at least 40% city routes. Regions over 10 km also enable a 15% target for regional routes at least 25 km long. A radius of at least 50 km enables a 5% target for trips at least 80 km long. Sparse coverage or the 2,000,000-point memory budget can prevent completion.
-- Progress includes the stage, saved routes and attempt budget. The app saves batches on pause, after up to 100 accepted routes, or after about 30 seconds of accepted work. It remembers rejected proposals for the current graph. Local transient failures get up to two retries. Compact areas use smaller attempt budgets. After three consecutive search rounds with no new routes, adjust the area or use a different road graph.
+- Progress includes the stage, saved routes and attempt budget. The app saves batches on stop, after up to 100 accepted routes, or after about 30 seconds of accepted work. It remembers rejected proposals for the current graph. Local transient failures get up to two retries. Compact areas use smaller attempt budgets. After three consecutive search rounds with no new routes, adjust the area or use a different road graph.
 - Valhalla checks car routes locally. The app verifies waypoint snap distance, connected legs, return paths and road classes. It slows near bends to reduce shortcuts when a receiver draws straight lines between fixes. Distances and access reflect mapped roads. Simulated stationary points do not establish legal parking.
 - An IMEI keeps its route and distance cursor. Disconnects freeze progress. Checkpoints are saved every 15 seconds and on clean stop. A crash may replay positions from the last saved checkpoint. Resizing the fleet on the same packs preserves assignments for IMEIs that keep their moving or parked role. New and reassigned vehicles receive fresh positions.
 

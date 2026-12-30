@@ -101,3 +101,75 @@ test('canceling an active download or conversion removes partial data', async (t
     assert.deepEqual(await fs.readdir(path.dirname(destination)), []);
   }
 });
+
+test('nearby progress distinguishes estimated expanded XML from exact bytes and pauses before the next write', async (t) => {
+  const destination = await fixture(t);
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const events = [];
+  let paused = false;
+  const options = {
+    waitWhilePaused: () => {
+      if (paused) {
+        entered.resolve();
+        return resume.promise;
+      }
+    },
+    onProgress: (event) => {
+      events.push(event);
+      if (event.phase === 'download' && event.bytes === 25) paused = true;
+    },
+    fetchImpl: async () => new Response(new ReadableStream({ start(controller) {
+      controller.enqueue(Buffer.from(xml.slice(0, 25)));
+      controller.enqueue(Buffer.from(xml.slice(25)));
+      controller.close();
+    } }), { headers: { 'content-encoding': 'gzip', 'content-length': '30' } }),
+    clipExtract: async ({ sourcePath, destinationPath }) => {
+      assert.equal(await fs.readFile(sourcePath, 'utf8'), xml);
+      await fs.writeFile(destinationPath, Buffer.alloc(1024));
+    }
+  };
+  const download = downloadCompactRoads(extract, destination, options);
+  await entered.promise;
+  assert.equal(events[0].bytes, 0);
+  assert.equal(events[0].totalBytes, null);
+  assert.equal(events[0].estimatedTotalBytes, 10 * 1024 ** 2);
+  assert.equal(events[0].resumable, false);
+  assert.equal(events[0].canPause, false);
+  assert.match(events[0].message, /Waiting/);
+  assert.equal(events[1].canPause, true);
+  assert.equal(events[1].decoded, true);
+  const folder = path.dirname(destination);
+  const [partial] = await fs.readdir(folder);
+  assert.equal((await fs.stat(path.join(folder, partial))).size, 25);
+  paused = false;
+  resume.resolve();
+  await download;
+  const completed = events.find((event) => event.phase === 'downloaded');
+  assert.equal(completed.bytes, xml.length);
+  assert.equal(completed.totalBytes, xml.length);
+  assert.equal(completed.canPause, false);
+  assert.equal(completed.decoded, true);
+  events.length = 0;
+  assert.equal((await downloadCompactRoads(extract, destination, options)).cached, true);
+  assert.deepEqual(events, []);
+});
+
+test('stopping a blocked compact stream cancels its pending read and discards incomplete XML', async (t) => {
+  const destination = await fixture(t);
+  const controller = new AbortController();
+  let canceled = false;
+  await assert.rejects(downloadCompactRoads(extract, destination, {
+    signal: controller.signal,
+    fetchImpl: async () => new Response(new ReadableStream({ cancel() { canceled = true; } }),
+      { headers: { 'content-length': String(xml.length) } }),
+    onProgress: (event) => {
+      if (!event.canPause) return;
+      assert.equal(event.totalBytes, xml.length);
+      assert.equal(event.estimatedTotalBytes, undefined);
+      setImmediate(() => controller.abort({ code: 'ROAD_STOPPED' }));
+    }
+  }), { name: 'AbortError' });
+  assert.equal(canceled, true);
+  assert.deepEqual(await fs.readdir(path.dirname(destination)), []);
+});

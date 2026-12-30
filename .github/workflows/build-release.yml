@@ -164,6 +164,8 @@ jobs:
 
             On Windows x64, choose **Real roads data**, set your base coordinates and radius, then select **Save and prepare roads**. Areas up to 10 km use a compact download by default. Start transmission when the saved routes support your fleet. [Road setup and map attribution](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/docs/ROAD-MODE.md)
 
+            During a download, check the file size, progress, speed and estimated time. **Pause** keeps the current session open. **Stop** saves eligible regional downloads for later. **Manage** shows disk usage and lets you clear downloads, maps or all offline road data with confirmation.
+
             ## 📦 Installation
 
             Download the installer for your operating system:

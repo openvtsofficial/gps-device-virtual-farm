@@ -20,6 +20,13 @@ const elements = Object.fromEntries([
   'roadAcceptedCount', 'roadSkippedCount', 'roadPreparationSearch',
   'roadPreparationMix', 'roadPreparationEta',
   'roadPreparationAdvice', 'roadPreparationSavedNote', 'roadPreparationActions',
+  'pauseRoadButton', 'stopRoadButton', 'transferStats', 'downloadSpeedGroup', 'downloadSpeed', 'downloadElapsed',
+  'downloadEtaGroup', 'downloadEta', 'transferHelp', 'routeDetails', 'lastPreparation',
+  'manageRoadStorageButton', 'settingsStorageButton', 'roadStorageDialog', 'closeStorageButton',
+  'storageUsed', 'storageFree', 'storageBar', 'storageCategories', 'storageNote',
+  'storageDialogTotal', 'storageDialogFree', 'storageDialogBar', 'storageDialogCategories',
+  'storageAreas', 'storageAreasLabel', 'storageFeedback', 'clearDownloadsButton',
+  'clearMapsButton', 'clearAllRoadsButton',
   'deviceCount', 'movingCount', 'parkedCount', 'targetValue', 'startButton',
   'roadStartHelp', 'roadStartHelpText', 'openRoadSetupButton',
   'stopButton', 'exportButton', 'runtimeStatus', 'runtimeStatusText',
@@ -52,7 +59,12 @@ let roadCoverageTimer = null;
 let preparationStopRequested = false;
 let useSavedRoutesAfterPause = false;
 let roadRetryTimer = null;
-let roadDownloadMeter = null;
+let pausePending = false;
+let progressUpdatedAt = 0;
+let storageRequest = 0;
+let roadStorage = null;
+let readingStorage = false;
+let clearingStorage = false;
 let roadRadiusEdited = false;
 const emptyRoadPreparation = { state: 'idle', status: null, stage: null, phase: null,
   routeCount: 0, targetRouteCount: 2000, attempts: 0, accepted: 0, rejected: 0,
@@ -112,6 +124,7 @@ function applySettings(value) {
   calculateComposition();
   elements.roadMaintenanceDetails.hidden = true;
   elements.roadInlineStatus.hidden = value.movementMode !== 'real-road';
+  if (value.movementMode === 'real-road' && !preparingRoads) void refreshRoadStorage();
   elements.roadRegionSummary.textContent = value.road?.regionMode === 'multi'
     ? `${value.road.regions.length} saved regions`
     : `${value.baseLatitude}, ${value.baseLongitude} · ${elements.roadRadiusInput.value} km radius`;
@@ -177,6 +190,143 @@ function setStatus(status, message) {
   elements.runtimeStatusText.textContent = message || labels[status] || status;
 }
 
+const roadStorageGroups = { downloads: 'Downloads', maps: 'Maps', routes: 'Routes', checkpoints: 'Positions' };
+
+function updateStorageControls() {
+  const locked = running || busy || preparingRoads || readingStorage || clearingStorage || !roadStorage;
+  elements.clearDownloadsButton.disabled = locked || !roadStorage.downloads.files;
+  elements.clearMapsButton.disabled = locked || !(roadStorage.maps.files + roadStorage.downloads.files);
+  elements.clearAllRoadsButton.disabled = locked || !roadStorage.files;
+  elements.closeStorageButton.disabled = clearingStorage;
+}
+
+function storageFeedback(message, error = false) {
+  elements.storageFeedback.textContent = message;
+  elements.storageFeedback.dataset.error = String(error);
+}
+
+function displayRoadStorage(inventory) {
+  roadStorage = inventory;
+  const { bytes, files, freeBytes, areas, areasTruncated, skipped } = inventory;
+  const free = Number.isFinite(freeBytes) ? `${formatBytes(freeBytes)} free on disk` : 'Free space unavailable';
+  elements.storageFree.textContent = elements.storageDialogFree.textContent = free;
+  elements.storageUsed.textContent = elements.storageDialogTotal.textContent = formatBytes(bytes);
+  elements.storageNote.textContent = skipped ? 'Some files could not be measured.'
+    : preparingRoads ? 'Disk usage at last check. Open Manage to refresh.'
+      : files ? `${formatInteger(files)} local file${files === 1 ? '' : 's'} · All areas` : 'No offline road data saved.';
+  for (const [bar, legend] of [[elements.storageBar, elements.storageCategories],
+    [elements.storageDialogBar, elements.storageDialogCategories]]) {
+    bar.replaceChildren();
+    legend.replaceChildren();
+    for (const [key, label] of Object.entries(roadStorageGroups)) {
+      const group = inventory[key];
+      const segment = document.createElement('span');
+      segment.dataset.group = key;
+      segment.style.width = bytes > 0 ? `${100 * group.bytes / bytes}%` : '0%';
+      bar.append(segment);
+      const row = document.createElement('div');
+      const dot = document.createElement('i');
+      dot.dataset.group = key;
+      const amount = document.createElement('strong');
+      amount.textContent = formatBytes(group.bytes);
+      row.title = `${formatInteger(group.files)} files · ${formatInteger(group.bytes)} bytes`;
+      row.append(dot, label, amount);
+      legend.append(row);
+    }
+  }
+  elements.storageAreasLabel.textContent = areasTruncated ? 'Recent saved areas' : `Saved areas (${areas.length})`;
+  elements.storageAreas.replaceChildren();
+  for (const area of areas) {
+    const row = document.createElement('li');
+    const coords = `${area.centerLatitude.toFixed(4)}, ${area.centerLongitude.toFixed(4)}`;
+    row.textContent = [coords, area.radiusKm ? `${area.radiusKm} km` : '',
+      area.graphReady ? 'Map built' : '', area.routeCount ? `${formatInteger(area.routeCount)} routes` : '']
+      .filter(Boolean).join(' · ');
+    elements.storageAreas.append(row);
+  }
+  if (!areas.length) elements.storageAreas.textContent = 'No saved maps or routes found.';
+  updateStorageControls();
+}
+
+async function refreshRoadStorage() {
+  if (!api?.getRoadStorage || clearingStorage) return;
+  const request = ++storageRequest;
+  readingStorage = true;
+  updateStorageControls();
+  storageFeedback('Checking local files…');
+  try {
+    const inventory = await api.getRoadStorage();
+    if (request !== storageRequest) return;
+    displayRoadStorage(inventory);
+    storageFeedback(running || preparingRoads
+      ? 'Stop transmission and road preparation before clearing data.'
+      : inventory.skipped ? 'Some files could not be measured. Totals may be incomplete.'
+        : 'You’ll be asked to confirm before files are removed.');
+  } catch {
+    if (request !== storageRequest) return;
+    roadStorage = null;
+    elements.storageUsed.textContent = elements.storageDialogTotal.textContent = 'Unavailable';
+    elements.storageFree.textContent = elements.storageDialogFree.textContent = '';
+    elements.storageNote.textContent = 'Open Manage to retry.';
+    for (const target of [elements.storageBar, elements.storageCategories, elements.storageDialogBar,
+      elements.storageDialogCategories, elements.storageAreas]) target.replaceChildren();
+    elements.storageAreasLabel.textContent = 'Saved areas';
+    storageFeedback('Could not read offline storage. Reopen this window to retry.', true);
+  } finally {
+    if (request === storageRequest) {
+      readingStorage = false;
+      updateStorageControls();
+    }
+  }
+}
+
+async function clearRoadData(scope) {
+  if (running || busy || preparingRoads || clearingStorage || readingStorage || !roadStorage) return;
+  clearingStorage = true;
+  busy = true;
+  setControls();
+  storageFeedback('Waiting for confirmation…');
+  try {
+    const result = await api.clearRoadStorage(scope);
+    displayRoadStorage(result.storage);
+    if (result.canceled) {
+      storageFeedback('Your offline data was kept.');
+      return;
+    }
+    settings = result.settings;
+    if (scope === 'all') {
+      roadPreparation = { ...emptyRoadPreparation };
+      roadPackInventory = null;
+    }
+    await refreshRoadCoverage();
+    storageFeedback(`Cleanup complete. ${formatBytes(result.storage.bytes)} of road data remains.`);
+  } catch (error) {
+    clearingStorage = false;
+    await refreshRoadStorage();
+    await refreshRoadCoverage();
+    storageFeedback(error.message || 'Could not clear all requested files. Check the remaining data.', true);
+  } finally {
+    busy = false;
+    clearingStorage = false;
+    setControls();
+  }
+}
+
+function openRoadStorage() {
+  elements.roadStorageDialog.showModal();
+  return refreshRoadStorage();
+}
+
+elements.manageRoadStorageButton.addEventListener('click', openRoadStorage);
+elements.settingsStorageButton.addEventListener('click', openRoadStorage);
+elements.closeStorageButton.addEventListener('click', () => elements.roadStorageDialog.close());
+elements.roadStorageDialog.addEventListener('cancel', (event) => {
+  if (clearingStorage) event.preventDefault();
+});
+elements.clearDownloadsButton.addEventListener('click', () => clearRoadData('downloads'));
+elements.clearMapsButton.addEventListener('click', () => clearRoadData('maps'));
+elements.clearAllRoadsButton.addEventListener('click', () => clearRoadData('all'));
+
 function preparationStage(value) {
   const stage = value?.stage;
   if (['map', 'download', 'map-data'].includes(stage)) return 'map';
@@ -189,14 +339,25 @@ function preparationStage(value) {
 }
 
 function preparationLabel(value, stage) {
-  if (preparationStopRequested && preparingRoads) return 'Pausing and saving verified routes…';
+  if (preparationStopRequested && preparingRoads) return preparationStopRequested === 'stop'
+    ? 'Stopping and saving verified work…' : 'Canceling preparation…';
+  if (preparingRoads && value.state === 'paused') return 'Paused. Resume to continue from here.';
+  if (preparingRoads && value.phase === 'download' && value.transfer?.resumedBytes > 0) {
+    return `Resumed ${value.transfer.extractName || 'download'} from ${formatBytes(value.transfer.resumedBytes)}.`;
+  }
   if (preparingRoads && retrySecondsRemaining(value) > 0) {
     return `A temporary road-engine error occurred. Retrying in ${retrySecondsRemaining(value)} seconds; saved routes remain available.`;
   }
   if (!preparingRoads) {
     if (value.state === 'ready') return 'The optional route-library goal is complete.';
     if (value.state === 'usable') return 'Verified routes are saved on this computer.';
-    if (value.state === 'canceled') return 'Build paused. Verified routes are saved locally.';
+    if (value.state === 'stopped') {
+      if (value.transfer?.resumable && !value.transfer.complete) return 'Stopped. The partial map is saved. Resume will check the server copy first.';
+      if (value.transfer && !value.transfer.complete) return 'Stopped. This map downloads from the beginning next time.';
+      return 'Stopped. Completed maps and verified routes are saved locally.';
+    }
+    if (value.state === 'canceled') return value.resumeAvailable === false
+      ? 'Canceled. Completed maps and verified routes are saved locally.' : 'Build paused. Verified routes are saved locally.';
     if (value.state === 'interrupted') return 'The previous build was interrupted. Continue from saved routes.';
     if (value.state === 'failed') return preparationReason(value) || 'The route build stopped after an error.';
     if (value.status === 'candidates-exhausted') return 'Search finished before reaching the optional library goal. Verified routes remain saved.';
@@ -224,6 +385,7 @@ function preparationLabel(value, stage) {
 }
 
 function formatApproximateTime(milliseconds) {
+  if (milliseconds < 60_000) return `${Math.max(1, Math.ceil(milliseconds / 1000))} sec`;
   const minutes = Math.max(1, Math.round(milliseconds / 60_000));
   if (minutes < 60) return `${minutes} min`;
   const hours = Math.round(minutes / 60);
@@ -248,11 +410,12 @@ function preparationReason(value) {
 
 function scheduleRoadRetryTick() {
   clearTimeout(roadRetryTimer);
-  if (!preparingRoads || retrySecondsRemaining(roadPreparation) <= 0) return;
+  if (!preparingRoads || roadPreparation.state === 'paused') return;
   roadRetryTimer = setTimeout(() => {
     renderRoadPreparation();
     scheduleRoadRetryTick();
   }, 1000);
+  roadRetryTimer.unref?.();
 }
 
 function catalogRouteCount(packs, selectedDigests) {
@@ -266,13 +429,72 @@ function catalogRouteCount(packs, selectedDigests) {
   return [...latestByRegion.values()].reduce((total, pack) => total + (pack.routeCount || 0), 0);
 }
 
+function renderTransfer(value, stage, paused) {
+  const file = value.transfer;
+  const downloading = preparingRoads && stage === 'map' && file && value.phase === 'download';
+  const stopped = !preparingRoads && value.state === 'stopped' && file?.resumable && !file.complete;
+  const showFile = downloading || stopped || (stage === 'map' && file?.complete);
+  const activeMs = preparingRoads && !paused && progressUpdatedAt ? Math.max(0, Date.now() - progressUpdatedAt) : 0;
+  const total = file?.totalBytes || file?.estimatedTotalBytes || 0;
+  const approximate = !file?.totalBytes && total > 0;
+  const exceeded = approximate && file.bytes >= total;
+  const measured = showFile && total > 0 && !exceeded;
+  elements.roadStageProgress.hidden = !stopped && (!preparingRoads || stage === 'routes' || !stage);
+  elements.lastPreparation.hidden = preparingRoads || !(value.elapsedMs > 0);
+  if (!elements.lastPreparation.hidden) {
+    const received = file?.complete ? ` · Last file ${formatBytes(file.bytes)}${file.decoded ? ' uncompressed' : ''}` : '';
+    elements.lastPreparation.textContent = `Last run ${formatDuration(value.elapsedMs)}${received}`;
+  }
+  if (!elements.roadStageProgress.hidden) {
+    let label = stage === 'graph' ? 'Building routing graph' : 'Looking for map data';
+    let text = 'Working…';
+    let percent = null;
+    if (showFile) {
+      const part = file.sourceCount > 1 ? `File ${file.sourceIndex} of ${file.sourceCount} · ` : '';
+      const size = measured ? ` of ${approximate ? '≈' : ''}${formatBytes(total)}` : ' received';
+      label = `${part}${formatBytes(file.bytes)}${size}${file.decoded ? ' · Uncompressed' : ''}`;
+      if (measured) {
+        percent = Math.min(100, Math.floor(100 * file.bytes / total));
+        text = `${approximate ? '≈' : ''}${percent}%`;
+      } else text = exceeded ? 'Estimate exceeded' : 'Size unknown';
+    }
+    elements.roadStageProgress.dataset.indeterminate = String(!measured && !stopped);
+    elements.roadStageProgressLabel.textContent = label;
+    elements.roadStageProgressValue.textContent = text;
+    elements.roadStageBar.style.width = measured ? `${percent}%` : '';
+    elements.roadStageTrack.setAttribute('aria-valuetext', `${label} · ${text}`);
+    if (measured) {
+      elements.roadStageTrack.setAttribute('aria-valuemax', '100');
+      elements.roadStageTrack.setAttribute('aria-valuenow', String(percent));
+    } else elements.roadStageTrack.removeAttribute('aria-valuenow');
+  }
+  elements.transferStats.hidden = !preparingRoads;
+  elements.downloadSpeedGroup.hidden = !downloading;
+  elements.downloadEtaGroup.hidden = !downloading;
+  elements.downloadElapsed.textContent = formatDuration((value.elapsedMs || 0) + activeMs);
+  const current = !paused && activeMs < 15000 && !preparationStopRequested;
+  elements.downloadSpeed.textContent = current && file?.bytesPerSecond > 0 ? `${formatBytes(file.bytesPerSecond)}/s` : '—';
+  elements.downloadEta.textContent = !current || exceeded || !total ? '—'
+    : file?.etaMs > 0 ? `≈${formatApproximateTime(file.etaMs)}` : file?.bytes >= total ? 'Finishing…' : 'Estimating…';
+  elements.transferHelp.hidden = !preparingRoads || Boolean(preparationStopRequested);
+  elements.transferHelp.textContent = downloading
+    ? (file.resumable ? 'Stop keeps this file for resume if the server copy matches. Cancel discards the partial file.'
+      : 'Pause keeps your place in this session. Stop or Cancel discards the unfinished file.')
+    : 'Stop keeps verified work for later. Cancel ends the job. Completed maps and verified routes stay saved.';
+  if (downloading && !file.resumable && !value.canPause) {
+    elements.transferHelp.textContent = 'Pause becomes available when the server starts sending roads.';
+  }
+}
+
 function renderRoadPreparation() {
   const visible = settings?.movementMode === 'real-road';
   elements.roadPreparationPanel.hidden = !visible;
   if (!visible) return;
   const value = roadPreparation;
-  const state = preparingRoads ? 'running' : value.state || 'idle';
-  const stage = preparationStage(value);
+  const paused = preparingRoads && value.state === 'paused';
+  const state = preparingRoads ? paused ? 'paused' : 'running' : value.state || 'idle';
+  const stage = !preparingRoads && value.transfer && !value.transfer.complete
+    ? 'map' : preparationStage(value);
   const routeCount = Math.max(0, Number(value.routeCount) || 0);
   const savedRouteCount = Math.max(0, Number(value.savedRouteCount ?? (preparingRoads ? 0 : routeCount)) || 0);
   const fleetCheck = preparingForFleet && value.minimumUsableRouteCount > 0;
@@ -284,12 +506,12 @@ function renderRoadPreparation() {
     roadCoverageResult && roadSelectionValid;
   elements.roadPreparationPanel.dataset.state = fleetReady ? 'ready' : state;
   elements.roadPreparationPanel.dataset.compact = String(fleetReady && !value.selectionError &&
-    !['failed', 'blocked', 'interrupted', 'canceled'].includes(state));
+    !['failed', 'blocked', 'interrupted', 'canceled', 'stopped'].includes(state));
   elements.roadPreparationBadge.textContent = fleetReady ? 'Ready to transmit' : preparingRoads
-    ? preparationStopRequested ? 'Saving'
+    ? preparationStopRequested ? 'Stopping' : paused ? 'Paused'
       : retrySecondsRemaining(value) > 0 ? 'Retrying'
         : ({ map: 'Downloading', graph: 'Building graph', routes: 'Verifying routes' })[stage] || 'Starting'
-    : ({ ready: 'Goal reached', usable: fleetChecked ? 'More coverage needed' : 'Checking fleet', canceled: 'Paused',
+    : ({ ready: 'Goal reached', usable: fleetChecked ? 'More coverage needed' : 'Checking fleet', stopped: 'Stopped', canceled: value.resumeAvailable === false ? 'Canceled' : 'Paused',
       interrupted: 'Interrupted', blocked: 'Needs attention', failed: 'Error',
       incomplete: 'Routes saved' })[state] || (routeCount ? 'Routes saved' : 'Not started');
   const stageOrder = ['map', 'graph', 'routes'];
@@ -300,7 +522,10 @@ function renderRoadPreparation() {
   }
   const detail = preparationLabel(value, stage);
   if (elements.preparationProgress.textContent !== detail) elements.preparationProgress.textContent = detail;
-  elements.roadTargetProgress.hidden = preparingForFleet && !fleetCheck;
+  elements.roadTargetProgress.hidden = stage !== 'routes' || (preparingForFleet && !fleetCheck);
+  elements.roadFleetReadiness.hidden = preparingRoads && stage !== 'routes';
+  elements.routeDetails.hidden = preparingRoads ? stage !== 'routes' : !value.attempts;
+  renderTransfer(value, stage, paused);
   elements.roadTargetLabel.textContent = fleetCheck ? 'First fleet check' : 'Optional library goal';
   elements.roadRouteCount.textContent = fleetCheck && routeCount > target
     ? `${formatInteger(routeCount)} verified` : `${formatInteger(routeCount)} / ${formatInteger(target)}`;
@@ -315,7 +540,7 @@ function renderRoadPreparation() {
     const saved = savedRouteCount > 0 ? `${formatInteger(savedRouteCount)} routes saved locally. ` : '';
     elements.roadFleetReadiness.textContent = saved + (preparingForFleet
       ? 'Preparation stops automatically once verified routes support this fleet.'
-      : 'Pause to check whether saved routes support this fleet.');
+      : 'Stop and check routes to test the saved fleet capacity.');
   } else if (fleetReady && coverage) {
     elements.roadFleetReadiness.textContent = `Ready for this fleet: ${formatInteger(coverage.requestedMoving || 0)} moving and ${formatInteger(coverage.requestedParked || 0)} parked vehicles. ${formatInteger(coverage.distinctRouteCount || 0)} distinct routes available locally.`;
   } else if (selectedPacks.length > 0 && coverage && roadSelectionValid) {
@@ -371,30 +596,7 @@ function renderRoadPreparation() {
       (largestRadius >= 50 ? ` · Intercity ${formatInteger(composition.intercityRoutes || 0)}/${formatInteger(Math.ceil(target * .05))}` : '');
   }
 
-  const bytes = Number(value.bytes);
-  const totalBytes = Number(value.totalBytes);
-  const hasDownloadProgress = preparingRoads && stage === 'map' &&
-    Number.isFinite(bytes) && Number.isFinite(totalBytes) && totalBytes > 0;
-  elements.roadStageProgress.hidden = !preparingRoads || stage === 'routes' || !stage;
-  if (!elements.roadStageProgress.hidden) {
-    elements.roadStageProgress.dataset.indeterminate = String(!hasDownloadProgress);
-    elements.roadStageProgressLabel.textContent = stage === 'map' ? 'Current map download' : 'Road graph build';
-    elements.roadStageProgressValue.textContent = hasDownloadProgress
-      ? `${formatBytes(bytes)} / ${formatBytes(totalBytes)}`
-      : stage === 'map' && bytes > 0 ? `${formatBytes(bytes)} received` : 'Working…';
-    elements.roadStageBar.style.width = hasDownloadProgress
-      ? `${Math.min(100, Math.round(bytes / totalBytes * 100))}%` : '';
-    if (hasDownloadProgress) {
-      elements.roadStageTrack.setAttribute('aria-valuemin', '0');
-      elements.roadStageTrack.setAttribute('aria-valuemax', String(totalBytes));
-      elements.roadStageTrack.setAttribute('aria-valuenow', String(Math.min(bytes, totalBytes)));
-      elements.roadStageTrack.removeAttribute('aria-valuetext');
-    } else {
-      elements.roadStageTrack.removeAttribute('aria-valuenow');
-      elements.roadStageTrack.setAttribute('aria-valuetext', stage === 'map' ? 'Finding map data' : 'Building road graph');
-    }
-  }
-
+  elements.roadPreparationEta.hidden = !preparingRoads || stage !== 'routes' || paused;
   const estimate = Number(value.estimatedRemainingMs);
   if (preparingRoads && retrySecondsRemaining(value) > 0) {
     elements.roadPreparationEta.textContent = `Automatic retry in ${retrySecondsRemaining(value)} seconds` +
@@ -410,10 +612,6 @@ function renderRoadPreparation() {
     elements.roadPreparationEta.textContent = (value.attempts || 0) >= 50 && (value.accepted || 0) < 3
       ? 'Time remaining: cannot estimate from the current route yield.'
       : 'Time remaining: estimating after more routes are verified…';
-  } else if (preparingRoads && stage === 'map' && Number.isFinite(value.estimatedDownloadRemainingMs) &&
-      value.estimatedDownloadRemainingMs > 0 && roadDownloadMeter &&
-      Date.now() - roadDownloadMeter.lastProgressAt < 15_000) {
-    elements.roadPreparationEta.textContent = `Current map file: about ${formatApproximateTime(value.estimatedDownloadRemainingMs)} remaining. Road graph and route verification follow.`;
   } else if (preparingForFleet) {
     elements.roadPreparationEta.textContent = 'After preparation, transmission uses the saved routes offline.';
   } else if (preparingRoads) {
@@ -444,13 +642,12 @@ function renderRoadPreparation() {
   elements.roadPreparationAdvice.hidden = !advice;
   elements.roadPreparationAdvice.textContent = advice;
   elements.roadPreparationSavedNote.textContent = preparingRoads
-    ? 'Pausing saves verified routes and checks this fleet’s capacity.'
+    ? 'Route checks pause after the current operation finishes.'
     : 'Add routes later when needed. Selecting a newer pack assigns fresh road positions for the same IMEIs on the next run.';
 }
 
 function mergeRoadPreparation(progress, { restore = false } = {}) {
   if (!progress || typeof progress !== 'object') return;
-  const previousStage = preparationStage(roadPreparation);
   const next = { ...(restore ? emptyRoadPreparation : roadPreparation) };
   for (const [key, value] of Object.entries(progress)) {
     if (value !== undefined) next[key] = value;
@@ -459,36 +656,9 @@ function mergeRoadPreparation(progress, { restore = false } = {}) {
     const inferredStage = preparationStage({ phase: progress.phase });
     if (inferredStage) next.stage = inferredStage;
   }
-  if (restore && next.state === 'running') next.state = 'interrupted';
-  if ((preparationStage(next) !== previousStage ||
-      ['map-index', 'map-select', 'download'].includes(progress.phase)) &&
-      progress.bytes === undefined) {
-    next.bytes = null;
-    next.totalBytes = null;
-    next.estimatedDownloadRemainingMs = null;
-    if (progress.phase === 'download' || progress.phase === 'map-select') roadDownloadMeter = null;
-  }
-  if (preparingRoads && next.phase === 'download' && Number.isFinite(progress.bytes) &&
-      Number.isFinite(progress.totalBytes) && progress.totalBytes > 0) {
-    const key = `${progress.extractName || ''}:${progress.sourceIndex || 1}`;
-    const now = Date.now();
-    if (!roadDownloadMeter || roadDownloadMeter.key !== key || progress.bytes < roadDownloadMeter.startBytes) {
-      roadDownloadMeter = { key, startBytes: progress.bytes, startedAt: now, lastBytes: progress.bytes,
-        lastProgressAt: now };
-    }
-    if (progress.bytes > roadDownloadMeter.lastBytes) {
-      roadDownloadMeter.lastBytes = progress.bytes;
-      roadDownloadMeter.lastProgressAt = now;
-    }
-    const elapsed = now - roadDownloadMeter.startedAt;
-    const transferred = progress.bytes - roadDownloadMeter.startBytes;
-    next.estimatedDownloadRemainingMs = elapsed >= 5000 && transferred >= 1024 ** 2 &&
-      now - roadDownloadMeter.lastProgressAt < 15_000 && progress.bytes < progress.totalBytes
-      ? (progress.totalBytes - progress.bytes) * elapsed / transferred : null;
-  } else if (preparationStage(next) !== 'map') {
-    roadDownloadMeter = null;
-    next.estimatedDownloadRemainingMs = null;
-  }
+  if (restore && ['running', 'paused'].includes(next.state)) next.state = 'interrupted';
+  if (Number.isFinite(progress.elapsedMs)) progressUpdatedAt = Date.now();
+  if (next.state === 'canceled' && next.resumeAvailable === false) delete next.transfer;
   roadPreparation = next;
   renderRoadPreparation();
   scheduleRoadRetryTick();
@@ -497,7 +667,7 @@ function mergeRoadPreparation(progress, { restore = false } = {}) {
 function preparationResultState(status) {
   if (status === 'ready') return 'ready';
   if (status === 'usable') return 'usable';
-  if (status === 'canceled') return 'canceled';
+  if (status === 'canceled' || status === 'stopped') return status;
   if (['candidates-exhausted', 'search-stalled', 'request-limit', 'incomplete'].includes(status)) return 'incomplete';
   if (['rate-limited', 'provider-unavailable', 'road-attributes-unavailable',
     'graph-changed', 'BUDGET_EXHAUSTED', 'PROVIDER_DISABLED', 'PROVIDER_COOLDOWN'].includes(status)) return 'blocked';
@@ -510,6 +680,7 @@ function needsRoadRegionChange() {
 }
 
 function setControls() {
+  updateStorageControls();
   const locked = running || busy || preparingRoads;
   const roadBlocker = roadStartBlocker();
   const fleetReady = settings?.movementMode === 'real-road' && roadBlocker === null;
@@ -526,10 +697,17 @@ function setControls() {
   elements.prepareRoadButton.hidden = preparingRoads;
   elements.roadPreparationActions.hidden = !preparingRoads;
   elements.cancelPreparationButton.hidden = !preparingRoads;
-  elements.cancelPreparationButton.disabled = preparationStopRequested;
-  elements.useSavedRoutesButton.hidden = !preparingRoads ||
+  const stopping = Boolean(preparationStopRequested) || roadPreparation.phase === 'complete';
+  const paused = roadPreparation.state === 'paused';
+  elements.pauseRoadButton.disabled = stopping || pausePending || !roadPreparation.canPause;
+  elements.pauseRoadButton.textContent = paused ? 'Resume' : 'Pause';
+  elements.pauseRoadButton.title = !roadPreparation.canPause ? 'Available during download and route checks' : '';
+  elements.cancelPreparationButton.disabled = stopping;
+  elements.stopRoadButton.disabled = stopping;
+  elements.useSavedRoutesButton.hidden = !preparingRoads || preparationStage(roadPreparation) !== 'routes' ||
     Math.max(0, Number(roadPreparation.savedRouteCount) || 0) === 0;
-  elements.useSavedRoutesButton.disabled = preparationStopRequested;
+  elements.useSavedRoutesButton.disabled = stopping;
+  elements.stopRoadButton.hidden = !elements.useSavedRoutesButton.hidden;
   elements.saveSettingsButton.disabled = locked;
   elements.cancelSettingsButton.disabled = busy;
   elements.closeSettingsButton.disabled = busy;
@@ -540,6 +718,9 @@ function setControls() {
   let preparationAction = 'Build local routes';
   if (roadCoverageError) preparationAction = 'Retry road check';
   else if (needsRegionChange) preparationAction = 'Adjust road region';
+  else if (roadPreparation.state === 'stopped') preparationAction = roadPreparation.transfer &&
+    !roadPreparation.transfer.complete && !roadPreparation.transfer.resumable ? 'Restart download' : 'Resume preparation';
+  else if (roadPreparation.state === 'canceled' && roadPreparation.resumeAvailable === false) preparationAction = 'Start preparation';
   else if (fleetReady && (roadPreparation.routeCount || 0) < (roadPreparation.targetRouteCount || 2000)) {
     preparationAction = 'Add more routes (optional)';
   } else if (['blocked', 'failed'].includes(roadPreparation.state)) preparationAction = 'Retry route build';
@@ -558,11 +739,11 @@ function setControls() {
     elements.roadInlineStatus.className = `road-inline-status ${status}`;
     if (!running && !busy) {
       setStatus(preparingRoads ? 'starting' : 'idle', {
-        preparing: 'Preparing roads', checking: 'Checking roads', blocked: 'Road setup needed', ready: 'Ready'
+        preparing: paused ? 'Preparation paused' : 'Preparing roads', checking: 'Checking roads', blocked: 'Road setup needed', ready: 'Ready'
       }[status]);
     }
     elements.roadInlineStatusText.textContent = {
-      preparing: preparationStopRequested ? 'Saving routes before pause…' : 'Preparing local road routes…',
+      preparing: stopping ? 'Stopping preparation…' : 'Preparing local road routes…',
       checking: 'Checking local roads…',
       blocked: roadCoverageError ? 'Road data check failed' : 'Road routes need attention',
       ready: 'Ready to transmit with saved routes'
@@ -712,15 +893,17 @@ async function selectRoadPacks() {
   }
 }
 
-async function prepareRoadRoutes({ preferRegional = false } = {}) {
+async function prepareRoadRoutes({ preferRegional = false, stopAtUsableRouteCount } = {}) {
   if (!api || settings?.movementMode !== 'real-road' || running || busy || preparingRoads) return;
   const requestedDeviceCount = clampInteger(elements.deviceCount.value, 1, 50_000, 100);
-  preparingForFleet = roadStartBlocker() !== null;
+  preparingForFleet = stopAtUsableRouteCount ?? (roadStartBlocker() !== null);
   preparingRoads = true;
   preparationStopRequested = false;
   useSavedRoutesAfterPause = false;
-  roadDownloadMeter = null;
+  progressUpdatedAt = Date.now();
+  if (roadStorage) elements.storageNote.textContent = 'Disk usage at last check. Open Manage to refresh.';
   roadPreparation = { ...emptyRoadPreparation, state: 'running',
+    preferRegional, stopAtUsableRouteCount: preparingForFleet,
     routeCount: roadPreparation.routeCount, savedRouteCount: roadPreparation.savedRouteCount,
     stage: 'map', phase: 'map-index', message: 'Finding map data for your saved region…',
     bytes: null, totalBytes: null };
@@ -729,7 +912,8 @@ async function prepareRoadRoutes({ preferRegional = false } = {}) {
     if (requestedDeviceCount !== settings.deviceCount) {
       settings = await api.saveSettings({ deviceCount: requestedDeviceCount });
       if (preparationStopRequested) {
-        mergeRoadPreparation({ state: 'canceled', status: 'canceled' });
+        const status = preparationStopRequested === 'stop' ? 'stopped' : 'canceled';
+        mergeRoadPreparation({ state: status, status, resumeAvailable: status === 'stopped' });
         return;
       }
     }
@@ -743,7 +927,7 @@ async function prepareRoadRoutes({ preferRegional = false } = {}) {
     const configuredRegions = settings.road?.regions?.length || 1;
     let selectionError = null;
     let newPackSelected = false;
-    if (packDigests.length === configuredRegions &&
+    if (preparationStopRequested !== 'cancel' && packDigests.length === configuredRegions &&
         (settings.road?.selectedRoutePackDigests || []).join('|') !== packDigests.join('|')) {
       try {
         const replacesSelectedPack = (settings.road?.selectedRoutePackDigests || []).length > 0;
@@ -764,14 +948,15 @@ async function prepareRoadRoutes({ preferRegional = false } = {}) {
         : 'Saved routes were checked. Add routes or lower the device count to support this fleet.');
     } else if (newPackSelected && !selectionError) {
       showToast('More routes selected. Vehicle road positions will be reassigned on the next transmission.');
-    } else if (!selectionError && roadStartBlocker() === null) {
+    } else if (!preparationStopRequested && !selectionError && roadStartBlocker() === null) {
       showToast('Roads are ready. You can start transmission.');
     }
   } catch (error) {
     const message = (error.message || 'Route preparation failed')
       .replace(/^Error invoking remote method 'road:prepare': Error: /, '');
     if (preparationStopRequested || error.name === 'AbortError' || /\babort(ed)?\b/i.test(message)) {
-      mergeRoadPreparation({ state: 'canceled', status: 'canceled', reason: null,
+      const status = preparationStopRequested === 'stop' ? 'stopped' : 'canceled';
+      mergeRoadPreparation({ state: status, status, reason: null, resumeAvailable: status === 'stopped',
         estimatedRemainingMs: null });
     } else {
       mergeRoadPreparation({ state: 'failed', status: 'failed', reason: message,
@@ -783,7 +968,8 @@ async function prepareRoadRoutes({ preferRegional = false } = {}) {
     preparingForFleet = false;
     preparationStopRequested = false;
     useSavedRoutesAfterPause = false;
-    roadDownloadMeter = null;
+    progressUpdatedAt = 0;
+    void refreshRoadStorage();
     scheduleRoadRetryTick();
     setControls();
   }
@@ -838,6 +1024,7 @@ async function stopSimulation() {
   } finally {
     running = false;
     busy = false;
+    if (settings?.movementMode === 'real-road') void refreshRoadStorage();
     setStatus('idle');
     setControls();
   }
@@ -1066,23 +1253,42 @@ elements.prepareRoadButton.addEventListener('click', () => {
     (settings.road?.regionMode === 'multi' ? elements.roadRegionsInput : elements.roadRadiusInput).focus();
     return;
   }
+  if (['stopped', 'interrupted'].includes(roadPreparation.state)) {
+    return prepareRoadRoutes({ preferRegional: roadPreparation.preferRegional,
+      stopAtUsableRouteCount: roadPreparation.stopAtUsableRouteCount });
+  }
   return prepareRoadRoutes();
 });
-async function pauseRoadPreparation(checkSavedRoutes = false) {
+async function stopRoadPreparation(mode, checkSavedRoutes = false) {
   if (!api || !preparingRoads || preparationStopRequested) return;
   useSavedRoutesAfterPause = checkSavedRoutes;
-  preparationStopRequested = true;
+  preparationStopRequested = mode;
   setControls();
-  try { await api.cancelPreparation(); }
+  try { await api.cancelPreparation(mode); }
   catch (error) {
     preparationStopRequested = false;
     useSavedRoutesAfterPause = false;
     setControls();
-    showToast(error.message || 'Could not pause route preparation', true);
+    showToast(error.message || 'Could not stop route preparation', true);
   }
 }
-elements.cancelPreparationButton.addEventListener('click', () => pauseRoadPreparation());
-elements.useSavedRoutesButton.addEventListener('click', () => pauseRoadPreparation(true));
+elements.pauseRoadButton.addEventListener('click', async () => {
+  if (!preparingRoads || preparationStopRequested || pausePending || !roadPreparation.canPause) return;
+  pausePending = true;
+  setControls();
+  try {
+    if (roadPreparation.state === 'paused') await api.resumePreparation();
+    else await api.pausePreparation();
+  } catch (error) {
+    showToast(error.message || 'Could not change pause state', true);
+  } finally {
+    pausePending = false;
+    setControls();
+  }
+});
+elements.stopRoadButton.addEventListener('click', () => stopRoadPreparation('stop'));
+elements.cancelPreparationButton.addEventListener('click', () => stopRoadPreparation('cancel'));
+elements.useSavedRoutesButton.addEventListener('click', () => stopRoadPreparation('stop', true));
 elements.openRoadSetupButton.addEventListener('click', () => {
   showRoadMaintenance();
 });
@@ -1094,7 +1300,7 @@ elements.minimizeButton.addEventListener('click', () => api?.minimizeWindow());
 elements.maximizeButton.addEventListener('click', () => api?.toggleMaximizeWindow());
 elements.closeButton.addEventListener('click', () => api?.closeWindow());
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && !elements.settingsModal.hidden) hideSettings();
+  if (event.key === 'Escape' && !elements.roadStorageDialog.open && !elements.settingsModal.hidden) hideSettings();
 });
 document.addEventListener('click', (event) => {
   if (event.target.tagName === 'A' && event.target.href) {
@@ -1118,7 +1324,9 @@ if (api) {
   });
   api.onRoadPreparationProgress((progress) => {
     if (!preparingRoads) return;
-    mergeRoadPreparation({ ...progress, state: 'running' });
+    const refresh = progress.state === 'paused' && roadPreparation.state !== 'paused';
+    mergeRoadPreparation({ ...progress, state: progress.state || 'running' });
+    if (refresh) void refreshRoadStorage();
     setControls();
   });
 

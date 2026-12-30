@@ -6,7 +6,8 @@ const { createHash, randomUUID } = require('node:crypto');
 
 const SCHEMA_VERSION = 1;
 const MAX_STATUS_BYTES = 16_384;
-const STATES = new Set(['running', 'ready', 'usable', 'incomplete', 'blocked', 'canceled']);
+const MAX_TRANSFER_BYTES = 32 * 1024 ** 3;
+const STATES = new Set(['running', 'paused', 'stopped', 'ready', 'usable', 'incomplete', 'blocked', 'canceled']);
 const NUMBER_FIELDS = ['routeCount', 'savedRouteCount', 'targetRouteCount', 'minimumUsableRouteCount', 'attempts', 'accepted', 'rejected',
   'attemptBudget', 'candidateCount', 'remainingCandidates', 'planningRound',
   'planningRoundLimit', 'attemptsSinceAccepted', 'elapsedMs', 'estimatedRemainingMs', 'retryInMs',
@@ -24,6 +25,49 @@ function preparationScope(config, targetRouteCount = 2000) {
     regions: regions.map(({ id, centerLatitude, centerLongitude, radiusKm, fleetWeight }) =>
       [id, centerLatitude, centerLongitude, radiusKm, fleetWeight]) };
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
+}
+
+// Transfer rate and ETA only describe an active stream. Persist the counts and
+// source label, never network headers, URLs, local filenames or timing samples.
+function normalizeTransfer(transfer) {
+  if (!transfer || typeof transfer !== 'object' || Array.isArray(transfer) ||
+      !Number.isSafeInteger(transfer.bytes)) throw new Error('Invalid road transfer');
+  const saved = {};
+  for (const field of ['bytes', 'totalBytes', 'estimatedTotalBytes', 'resumedBytes']) {
+    const value = transfer[field];
+    if (value === undefined) continue;
+    if (value === null && (field === 'totalBytes' || field === 'estimatedTotalBytes')) {
+      saved[field] = null;
+      continue;
+    }
+    if (!Number.isSafeInteger(value) || value < 0 || value > MAX_TRANSFER_BYTES) {
+      throw new Error(`Invalid road transfer ${field}`);
+    }
+    saved[field] = value;
+  }
+  for (const field of ['sourceIndex', 'sourceCount']) {
+    const value = transfer[field];
+    if (value === undefined) continue;
+    if (!Number.isInteger(value) || value < 1 || value > 8) throw new Error(`Invalid road transfer ${field}`);
+    saved[field] = value;
+  }
+  for (const field of ['resumable', 'complete', 'decoded']) {
+    if (transfer[field] === undefined) continue;
+    if (typeof transfer[field] !== 'boolean') throw new Error(`Invalid road transfer ${field}`);
+    saved[field] = transfer[field];
+  }
+  if (transfer.extractName !== undefined) {
+    if (typeof transfer.extractName !== 'string' || transfer.extractName.length > 300) {
+      throw new Error('Invalid road transfer label');
+    }
+    saved.extractName = transfer.extractName;
+  }
+  if (saved.resumedBytes > saved.bytes || saved.sourceIndex > saved.sourceCount ||
+      (saved.totalBytes != null && (saved.bytes > saved.totalBytes ||
+        (saved.complete && saved.bytes !== saved.totalBytes)))) {
+    throw new Error('Inconsistent road transfer progress');
+  }
+  return saved;
 }
 
 function normalizeStatus(status) {
@@ -54,12 +98,12 @@ function normalizeStatus(status) {
     }
     normalized.retryAt = status.retryAt;
   }
-  if (status.resumeAvailable !== undefined) {
-    if (typeof status.resumeAvailable !== 'boolean') {
-      throw new Error('Invalid road preparation resume availability');
-    }
-    normalized.resumeAvailable = status.resumeAvailable;
+  for (const field of ['resumeAvailable', 'preferRegional', 'stopAtUsableRouteCount']) {
+    if (status[field] === undefined) continue;
+    if (typeof status[field] !== 'boolean') throw new Error(`Invalid road preparation status ${field}`);
+    normalized[field] = status[field];
   }
+  if (status.transfer != null) normalized.transfer = normalizeTransfer(status.transfer);
   if (status.composition !== undefined) {
     const composition = status.composition;
     if (!composition || typeof composition !== 'object' ||
@@ -82,28 +126,69 @@ class RoadPreparationStatusStore {
     this.filePath = path.join(rootDir, 'jobs', 'preparation-status.json');
   }
 
-  async read(scope) {
-    if (!/^[a-f0-9]{64}$/.test(scope || '')) return null;
+  async #readRecord() {
+    let raw;
     try {
-      const raw = await fs.readFile(this.filePath);
-      if (raw.length > MAX_STATUS_BYTES) return null;
+      const stat = await fs.lstat(this.filePath);
+      if (!stat.isFile() || stat.size > MAX_STATUS_BYTES) return null;
+      raw = await fs.readFile(this.filePath);
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    if (raw.length > MAX_STATUS_BYTES) return null;
+    try {
       const record = JSON.parse(raw.toString('utf8'));
-      if (record.schemaVersion !== SCHEMA_VERSION || record.scope !== scope ||
+      if (record.schemaVersion !== SCHEMA_VERSION || typeof record.scope !== 'string' ||
+          !/^[a-f0-9]{64}$/.test(record.scope) ||
           !Number.isInteger(record.lastUpdatedAt) || record.lastUpdatedAt < 0) return null;
-      const status = normalizeStatus(record);
-      return { ...status, state: status.state === 'running' ? 'interrupted' : status.state,
-        ...(status.state === 'running' ? { estimatedRemainingMs: null,
-          retryInMs: null, retryAt: null } : {}),
-        lastUpdatedAt: record.lastUpdatedAt };
+      return { schemaVersion: SCHEMA_VERSION, scope: record.scope,
+        ...normalizeStatus(record), lastUpdatedAt: record.lastUpdatedAt };
     } catch { return null; }
   }
 
+  async read(scope) {
+    if (!/^[a-f0-9]{64}$/.test(scope || '')) return null;
+    const record = await this.#readRecord().catch(() => null);
+    if (!record || record.scope !== scope) return null;
+    const { schemaVersion, scope: storedScope, ...status } = record;
+    if (status.state === 'running' || status.state === 'paused') {
+      return { ...status, state: 'interrupted', estimatedRemainingMs: null,
+        retryInMs: null, retryAt: null };
+    }
+    return status;
+  }
+
+  // Called only while preparation is idle. Removing cached downloads must
+  // not invalidate the saved catalog or make its last update look newer.
+  async forgetTransfer() {
+    // A map-only cleanup does not preflight the separate route storage tree.
+    const jobs = path.dirname(this.filePath);
+    for (const dir of [path.dirname(jobs), jobs]) {
+      try {
+        if (!(await fs.lstat(dir)).isDirectory()) return false;
+      } catch (error) {
+        if (error.code === 'ENOENT') return false;
+        throw error;
+      }
+    }
+    const record = await this.#readRecord();
+    if (!record?.transfer) return false;
+    delete record.transfer;
+    await this.#persist(record);
+    return true;
+  }
+
   async write(scope, status) {
-    if (!/^[a-f0-9]{64}$/.test(scope || '')) {
+    if (typeof scope !== 'string' || !/^[a-f0-9]{64}$/.test(scope)) {
       throw new Error('Invalid road preparation status scope');
     }
     const record = { schemaVersion: SCHEMA_VERSION, scope,
       ...normalizeStatus(status), lastUpdatedAt: Date.now() };
+    return this.#persist(record);
+  }
+
+  async #persist(record) {
     const payload = JSON.stringify(record);
     if (Buffer.byteLength(payload) > MAX_STATUS_BYTES) {
       throw new Error('Road preparation status exceeds size limit');

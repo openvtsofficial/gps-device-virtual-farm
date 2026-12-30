@@ -29,6 +29,7 @@ const { SimulatorController } = require('./simulator-controller');
 const { resolveRoadPreparationSource } = require('./road-preparation-source');
 const { RoadPreparationStatusStore, preparationScope } = require('./road-preparation-status-store');
 const { RoadPreparationProgress } = require('./road-preparation-progress');
+const { inspectRoadStorage, clearRoadStorage } = require('./road-storage');
 const { configureChromiumStorage } = require('./chromium-storage');
 
 let mainWindow = null;
@@ -42,6 +43,13 @@ let localRouteProvider = null;
 let graphManager = null;
 let localRouterHealth = { checkedAt: 0, value: { ready: false } };
 let preparationController = null;
+let preparationProgress = null;
+function abortPreparation(mode) {
+  preparationController?.abort(Object.assign(new Error(mode === 'stop'
+    ? 'Road preparation stopped' : 'Road preparation canceled'), {
+    name: 'AbortError', code: mode === 'stop' ? 'ROAD_STOPPED' : 'ROAD_CANCELED'
+  }));
+}
 let preparationPromise = null;
 let simulatorStartPending = false;
 let roadPackSelectionPending = false;
@@ -302,6 +310,50 @@ function registerIpc() {
     }
   });
 
+  ipcMain.handle('road:storage', (event) => {
+    assertTrusted(event);
+    return inspectRoadStorage(app.getPath('userData'));
+  });
+
+  ipcMain.handle('road:clear-storage', async (event, scope) => {
+    assertTrusted(event);
+    if (simulator.worker || simulatorStartPending || preparationController ||
+        roadPackSelectionPending || shutdownInProgress) {
+      throw new Error('Stop transmission and road preparation before clearing offline data.');
+    }
+    if (!['downloads', 'maps', 'all'].includes(scope)) throw new Error('Unknown cleanup option');
+    roadPackSelectionPending = true;
+    try {
+      const directory = app.getPath('userData');
+      const inventory = await inspectRoadStorage(directory);
+      const [label, size, detail] = {
+        downloads: ['Clear downloads', inventory.downloads.bytes,
+          'Removes source files and unfinished downloads. Built maps, verified routes and vehicle positions stay on this computer.'],
+        maps: ['Clear maps', inventory.maps.bytes + inventory.downloads.bytes,
+          'Removes downloads and built maps. Verified routes and vehicle positions stay available. Expanding routes may require a new download.'],
+        all: ['Clear all road data', inventory.bytes,
+          'Removes every offline map, saved route and vehicle position for real roads. You will need to prepare roads again. Simulator settings are kept.']
+      }[scope];
+      const { response } = await dialog.showMessageBox(mainWindow, {
+        type: 'warning', buttons: ['Keep data', label], defaultId: 0, cancelId: 0,
+        title: 'Offline road data', message: label + ' for all areas?',
+        detail: detail + '\n\n' + size.toLocaleString() + ' bytes will be removed. This cannot be undone.'
+      });
+      if (response !== 1 || shutdownInProgress) return { canceled: true, storage: inventory };
+      localRouterHealth.checkedAt = 0;
+      let storage = await clearRoadStorage(directory, scope);
+      if (scope === 'all') {
+        const { road } = settingsStore.get();
+        await settingsStore.save({ road: { ...road, selectedRoutePackDigests: [] } });
+      } else if (await preparationStatusStore.forgetTransfer()) {
+        storage = await inspectRoadStorage(directory);
+      }
+      return { canceled: false, storage, settings: settingsStore.get() };
+    } finally {
+      roadPackSelectionPending = false;
+    }
+  });
+
   ipcMain.handle('road:prepare', async (event, input = {}) => {
     assertTrusted(event);
     if (simulator.worker || simulatorStartPending || preparationController || roadPackSelectionPending) {
@@ -312,6 +364,9 @@ function registerIpc() {
     preparationController = new AbortController();
     preparationPromise = (async () => {
       const progress = new RoadPreparationProgress({
+        signal: preparationController.signal,
+        preferRegional: input.preferRegional === true,
+        stopAtUsableRouteCount: input.stopAtUsableRouteCount === true,
         store: preparationStatusStore,
         scope: preparationScope(config, input.targetRouteCount ?? 2000),
         targetRouteCount: input.targetRouteCount ?? 2000,
@@ -323,11 +378,13 @@ function registerIpc() {
           details: { error: error.message } })
       });
       try {
+        preparationProgress = progress;
         await progress.start();
         graphManager.setRegions(config.road.regions);
         if (input.source === 'local') {
           await graphManager.ensureGraphs(config.road.regions, {
             signal: preparationController.signal,
+            waitWhilePaused: () => progress.waitWhilePaused(),
             preferRegional: input.preferRegional === true,
             onProgress: (event) => progress.update(event)
           });
@@ -350,12 +407,19 @@ function registerIpc() {
           requireContinuousMotion: config.road.requireEnterpriseDiversityGate,
           actionId: randomUUID(),
           signal: preparationController.signal,
+          waitWhilePaused: () => progress.waitWhilePaused(),
           onProgress: (event) => progress.update(event)
         });
+        if (result.status === 'canceled') {
+          const stopped = preparationController.signal.reason?.code === 'ROAD_STOPPED';
+          result.status = stopped ? 'stopped' : 'canceled';
+          result.resumeAvailable = stopped;
+        }
         await progress.finish(result);
         return result;
       } catch (error) {
         await progress.fail(error, preparationController.signal.aborted || error.name === 'AbortError');
+        if (preparationController.signal.aborted) return { ...progress.status, packDigests: [] };
         throw error;
       } finally {
         if (input.source === 'local') await localRouteProvider.stopSession();
@@ -365,13 +429,23 @@ function registerIpc() {
       return await preparationPromise;
     } finally {
       preparationController = null;
+      preparationProgress = null;
       preparationPromise = null;
     }
   });
 
-  ipcMain.handle('road:cancel-preparation', (event) => {
+  ipcMain.handle('road:pause-preparation', (event) => {
     assertTrusted(event);
-    preparationController?.abort();
+    return preparationProgress?.setPaused(true) ?? false;
+  });
+  ipcMain.handle('road:resume-preparation', (event) => {
+    assertTrusted(event);
+    return preparationProgress?.setPaused(false) ?? false;
+  });
+  ipcMain.handle('road:cancel-preparation', (event, mode = 'cancel') => {
+    assertTrusted(event);
+    if (!['stop', 'cancel'].includes(mode)) throw new Error('Invalid preparation action');
+    abortPreparation(mode);
     return true;
   });
 
@@ -554,7 +628,7 @@ app.on('before-quit', (event) => {
   if (shutdownInProgress) return;
   event.preventDefault();
   shutdownInProgress = true;
-  preparationController?.abort();
+  abortPreparation('stop');
   Promise.allSettled([
     Promise.resolve(simulator?.worker ? simulator.stop() : null),
     Promise.resolve(preparationPromise)

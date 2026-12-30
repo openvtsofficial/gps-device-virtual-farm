@@ -48,7 +48,7 @@ npm run verify
 
 Synthetic mode remains the default. On Windows x64, use **Settings → Real roads data** and set the base latitude, longitude and road radius. A 5 km radius is a good starting point for city tests. If you previously saved a larger radius, it stays in effect until you change it. Choose **Save and prepare roads**. Preparation starts automatically when the saved routes cannot support your fleet. Choose **Start transmission** once the app reports **Ready to transmit**.
 
-For 2–10 km the app requests nearby OpenStreetMap roads from Overpass using rounded map bounds. Above 10 km, or if you explicitly select a full regional map, it uses Geofabrik extracts that may take several GB. The first map download requires internet. The app builds routes locally and reuses matching data on later runs. The default diversity check requires separate closed tours and stationary positions at least 50 m apart. You can add more routes after the first successful build. Changing route packs or the scenario seed starts a new vehicle assignment.
+For 2–10 km the app requests nearby OpenStreetMap roads from Overpass using rounded map bounds. Above 10 km, or if you explicitly select a full regional map, it uses Geofabrik extracts that may take several GB. The first map download requires internet. Use **Pause** and **Resume** during transfers. Open **Offline road data → Manage** to check disk space or clear downloads, maps or all saved road data. The app builds routes locally and reuses matching data on later runs. The default diversity check requires separate closed tours and stationary positions at least 50 m apart. You can add more routes after the first successful build. Changing route packs or the scenario seed starts a new vehicle assignment.
 
 The worker sends GT06 positions along the saved road geometry without contacting a map service. Checkpoints save progress every 15 seconds and on clean stop. See [road preparation, recovery and coverage limits](docs/ROAD-MODE.md). Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
@@ -65,7 +65,7 @@ npm run dist:win
 ```
 
 The installer is created in `release/` as:
-- `GPS-Device-Farm-Setup-1.2.0.exe` - NSIS installer
+- `GPS-Device-Farm-Setup-1.3.0.exe` - NSIS installer
 
 To create an unpacked portable Windows build instead:
 
@@ -86,7 +86,7 @@ npm install
 npm run dist:mac
 ```
 
-The x64 ZIP archive is created in `release/` as `GPS-Device-Farm-Setup-1.2.0.zip`.
+The x64 ZIP archive is created in `release/` as `GPS-Device-Farm-Setup-1.3.0.zip`.
 
 **Note:** For distribution outside the App Store, you need an Apple Developer ID certificate to sign the app. Without signing, users will see Gatekeeper warnings.
 
@@ -100,12 +100,12 @@ npm run dist:linux
 ```
 
 This creates in `release/`:
-- `GPS-Device-Farm-Setup-1.2.0.deb` - Debian/Ubuntu package
-- `GPS-Device-Farm-Setup-1.2.0.AppImage` - Universal Linux AppImage
+- `GPS-Device-Farm-Setup-1.3.0.deb` - Debian/Ubuntu package
+- `GPS-Device-Farm-Setup-1.3.0.AppImage` - Universal Linux AppImage
 
 **Installation:**
-- **DEB (Ubuntu/Debian):** `sudo dpkg -i GPS-Device-Farm-Setup-1.2.0.deb`
-- **AppImage:** Make it executable: `chmod +x GPS-Device-Farm-Setup-1.2.0.AppImage` then run it
+- **DEB (Ubuntu/Debian):** `sudo dpkg -i GPS-Device-Farm-Setup-1.3.0.deb`
+- **AppImage:** Make it executable: `chmod +x GPS-Device-Farm-Setup-1.3.0.AppImage` then run it
 
 ### Build All Platforms
 

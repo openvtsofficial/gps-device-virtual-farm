@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
-const { regionBounds, cachedDownload, hashFile, publishExtract } = require('./geofabrik-source');
+const { regionBounds, cachedDownload, hashFile, publishExtract, downloadControl } = require('./geofabrik-source');
 const { abortError } = require('./provider-budget');
 
 const MAX_COMPACT_RADIUS_KM = 10;
@@ -30,10 +30,14 @@ function compactExtract(region, endpoint = process.env.GPS_FARM_OVERPASS_URL || 
     `way["highway"~"${roads}"]["area"!="yes"](${south},${west},${north},${east})->.roads;` +
     '(.roads;rel(bw.roads)["type"="restriction"];);(._;>;);out body;';
   const id = 'nearby-' + createHash('sha256').update(query).digest('hex').slice(0, 24);
-  return { id, name: `nearby roads (${region.radiusKm} km)`, url: url.href, bounds, query };
+  // Approximate expanded XML only, rounded to whole MiB. A 5 km Delhi sample
+  // was about 10 MiB. Local road density can change this substantially.
+  const estimatedTotalBytes = Math.round(10 * (region.radiusKm / 5) ** 2) * 1024 ** 2;
+  return { id, name: `nearby roads (${region.radiusKm} km)`, url: url.href, bounds, query,
+    estimatedTotalBytes };
 }
 
-async function writeOsm(response, file, signal, onProgress) {
+async function writeOsm(response, file, control, onProgress, estimatedTotalBytes) {
   const declared = Number(response.headers.get('content-length'));
   if (!response.ok || declared > MAX_XML_BYTES || !response.body?.getReader) {
     await response.body?.cancel().catch(() => {});
@@ -41,8 +45,11 @@ async function writeOsm(response, file, signal, onProgress) {
     throw new Error('Missing or oversized road data. Try a smaller radius.');
   }
   // Fetch decompresses the stream, while Content-Length may describe gzip.
-  const totalBytes = !response.headers.get('content-encoding') && declared > 0 ? declared : null;
-  const reader = response.body.getReader();
+  const encoding = response.headers.get('content-encoding');
+  const totalBytes = (!encoding || encoding === 'identity') &&
+    Number.isSafeInteger(declared) && declared > 0 ? declared : null;
+  const transfer = { phase: 'download', totalBytes, canPause: true, resumable: false, decoded: true,
+    ...(!totalBytes && estimatedTotalBytes ? { estimatedTotalBytes } : {}) };
   let bytes = 0;
   let lastProgress = 0;
   let tail = '';
@@ -50,10 +57,8 @@ async function writeOsm(response, file, signal, onProgress) {
   let handle;
   try {
     handle = await fs.open(file, 'wx');
-    while (true) {
-      if (signal.aborted) throw abortError();
-      const { done, value } = await reader.read();
-      if (done) break;
+    onProgress?.({ ...transfer, bytes: 0 });
+    for await (const value of control.chunks(response)) {
       bytes += value.byteLength;
       if (bytes > MAX_XML_BYTES) throw new Error('Road data exceeds 128 MiB. Try a smaller radius.');
       // Overpass can return HTTP 200 with partial data and an error remark.
@@ -65,7 +70,8 @@ async function writeOsm(response, file, signal, onProgress) {
       tail = text.slice(-128);
       await handle.writeFile(value);
       if (Date.now() - lastProgress >= 250) {
-        onProgress?.({ phase: 'download', bytes, totalBytes });
+        await control.checkpoint();
+        onProgress?.({ ...transfer, bytes });
         lastProgress = Date.now();
       }
     }
@@ -73,17 +79,16 @@ async function writeOsm(response, file, signal, onProgress) {
       throw new Error('Incomplete OpenStreetMap download');
     }
     if (!hasWay) throw new Error('No mapped driving roads found. Check the coordinates or widen the radius.');
-    onProgress?.({ phase: 'downloaded', bytes, totalBytes: bytes });
+    onProgress?.({ phase: 'downloaded', bytes, totalBytes: bytes, canPause: false, decoded: true });
   } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
+    await response.body.cancel().catch(() => {});
     await handle?.close();
   }
 }
 
 async function downloadCompactRoads(extract, destination, { signal, onProgress, clipExtract,
-  binaryPath, fetchImpl = globalThis.fetch } = {}) {
-  const cached = await cachedDownload(destination, extract.url, MAX_XML_BYTES);
+  binaryPath, fetchImpl = globalThis.fetch, waitWhilePaused } = {}) {
+  const cached = await cachedDownload(destination, extract.url, MAX_XML_BYTES, { signal, waitWhilePaused });
   if (signal?.aborted) throw abortError();
   if (cached?.extractId === extract.id) return cached;
   const temporary = `${destination}.${randomUUID()}`;
@@ -91,29 +96,34 @@ async function downloadCompactRoads(extract, destination, { signal, onProgress, 
   const pbf = `${temporary}.osm.pbf`;
   await fs.mkdir(path.dirname(destination), { recursive: true });
   try {
-    const timeout = AbortSignal.timeout(90_000);
-    const combined = signal ? AbortSignal.any([timeout, signal]) : timeout;
+    const control = downloadControl(signal, waitWhilePaused, 90_000);
     try {
+      await control.checkpoint();
+      onProgress?.({ phase: 'download', bytes: 0, totalBytes: null,
+        estimatedTotalBytes: extract.estimatedTotalBytes, canPause: false, resumable: false,
+        decoded: true, message: 'Waiting for nearby OpenStreetMap roads…' });
+      if (signal?.aborted) throw abortError();
       const response = await fetchImpl(extract.url, {
-        method: 'POST', redirect: 'error', cache: 'no-store', signal: combined,
+        method: 'POST', redirect: 'error', cache: 'no-store', signal: control.signal,
         headers: { Accept: 'application/osm3s+xml, application/xml, text/xml',
           'User-Agent': 'OpenVTS-GPS-Device-Farm (+https://github.com/openvtsofficial/gps-device-virtual-farm)' },
         body: new URLSearchParams({ data: extract.query })
       });
-      await writeOsm(response, xml, combined, onProgress);
+      await writeOsm(response, xml, control, onProgress, extract.estimatedTotalBytes);
     } catch (error) {
       if (signal?.aborted) throw abortError();
-      const detail = timeout.aborted ? 'The map server timed out.' : error.message;
+      const detail = control.timedOut() ? 'The map server timed out.' : error.message;
       throw new Error(`Nearby roads download failed. ${detail} Retry later or choose a full regional map in Settings.`,
         { cause: error });
-    }
+    } finally { control.close(); }
+    await waitWhilePaused?.();
     if (signal?.aborted) throw abortError();
     onProgress?.({ phase: 'clip', message: 'Converting nearby OpenStreetMap roads for local routing…' });
     await clipExtract({ binaryPath, sourcePath: xml, destinationPath: pbf,
       bounds: extract.bounds, signal, onProgress });
     const { size } = await fs.stat(pbf);
     if (size < 1024 || size > MAX_XML_BYTES) throw new Error('Invalid compact road extract size');
-    const sha256 = await hashFile(pbf);
+    const sha256 = await hashFile(pbf, { signal, waitWhilePaused });
     if (signal?.aborted) throw abortError();
     return await publishExtract(pbf, destination, { schemaVersion: 1, sourceUrl: extract.url,
       extractId: extract.id, bytes: size, sha256, downloadedAtUtc: new Date().toISOString() });

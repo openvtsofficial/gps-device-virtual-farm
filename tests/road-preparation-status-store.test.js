@@ -59,3 +59,69 @@ test('usable partial catalog status survives restart', async (t) => {
   assert.equal(loaded.savedRouteCount, 500);
   assert.equal(loaded.resumeAvailable, true);
 });
+
+test('paused transfer recovers as interrupted without stale speed, ETA or retry times', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gps-road-pause-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const scope = preparationScope(config);
+  const store = new RoadPreparationStatusStore(root);
+  const transfer = { bytes: 5 * 1024 ** 3, totalBytes: 32 * 1024 ** 3,
+    estimatedTotalBytes: null, resumedBytes: 4 * 1024 ** 3, resumable: true,
+    complete: false, sourceIndex: 2, sourceCount: 3, extractName: 'Northern region' };
+  await store.write(scope, { state: 'paused', stage: 'download', phase: 'download',
+    preferRegional: true, stopAtUsableRouteCount: false, retryAt: Date.now(),
+    retryInMs: 10_000, estimatedRemainingMs: 100_000, canPause: true,
+    transfer: { ...transfer, bytesPerSecond: 100, etaMs: 30_000, localPath: 'private' } });
+  const result = await new RoadPreparationStatusStore(root).read(scope);
+  assert.equal(result.state, 'interrupted');
+  assert.equal(result.preferRegional, true);
+  assert.equal(result.stopAtUsableRouteCount, false);
+  assert.equal(result.estimatedRemainingMs, null);
+  assert.equal(result.retryAt, null);
+  assert.equal(result.retryInMs, null);
+  assert.deepEqual(result.transfer, transfer);
+  assert.doesNotMatch(await fs.readFile(store.filePath, 'utf8'), /bytesPerSecond|etaMs|private|canPause/);
+});
+
+test('stopped actions retain their choices and catalog after clearing transfer progress', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gps-road-stop-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const scope = preparationScope(config);
+  const store = new RoadPreparationStatusStore(root);
+  assert.equal(await store.forgetTransfer(), false);
+  assert.deepEqual(await fs.readdir(root), []);
+  const transfer = { bytes: 8192, totalBytes: null, estimatedTotalBytes: 8000,
+    resumedBytes: 0, resumable: false, complete: false };
+  const saved = { state: 'stopped', status: 'stopped', stage: 'complete', phase: 'complete',
+    preferRegional: false, stopAtUsableRouteCount: true, routeCount: 19,
+    savedRouteCount: 17, resumeAvailable: true, attempts: 62 };
+  const { lastUpdatedAt } = await store.write(scope, { ...saved, transfer });
+  const restarted = new RoadPreparationStatusStore(root);
+  assert.deepEqual(await restarted.read(scope), { ...saved, transfer, lastUpdatedAt });
+  assert.equal(await restarted.forgetTransfer(), true);
+  assert.deepEqual(await restarted.read(scope), { ...saved, lastUpdatedAt });
+  assert.equal(await restarted.forgetTransfer(), false);
+  assert.deepEqual(await fs.readdir(path.dirname(store.filePath)), ['preparation-status.json']);
+});
+
+test('invalid transfer fields cannot overwrite valid preparation progress', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gps-road-invalid-transfer-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const scope = preparationScope(config);
+  const store = new RoadPreparationStatusStore(root);
+  await store.write(scope, { state: 'ready', transfer: { bytes: 1024, totalBytes: 1024, complete: true } });
+  for (const fields of [
+    { bytes: '1' }, { bytes: NaN }, { bytes: 1.5 }, { bytes: -1 },
+    { totalBytes: 32 * 1024 ** 3 + 1 }, { estimatedTotalBytes: Infinity },
+    { resumedBytes: 501 }, { totalBytes: 499 }, { totalBytes: 600, complete: true },
+    { sourceIndex: 0 }, { sourceCount: 9 }, { sourceIndex: 3, sourceCount: 2 },
+    { resumable: 1 }, { complete: 'false' }, { extractName: 'a'.repeat(301) }
+  ]) {
+    await assert.rejects(store.write(scope, { state: 'stopped', transfer: { bytes: 500, ...fields } }),
+      /road transfer/);
+  }
+  await assert.rejects(store.write(scope, { state: 'paused', stopAtUsableRouteCount: 'true' }),
+    /stopAtUsableRouteCount/);
+  await assert.rejects(store.write(scope, { state: 'running', preferRegional: 1 }), /preferRegional/);
+  assert.equal((await store.read(scope)).state, 'ready');
+});

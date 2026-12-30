@@ -1,6 +1,6 @@
 {
   "name": "gps-device-farm",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Minimal Electron desktop application for realistic GT06 GPS device load simulation",
   "main": "src/main/main.js",
   "private": true,

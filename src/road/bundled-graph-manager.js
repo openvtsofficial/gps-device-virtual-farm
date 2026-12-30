@@ -463,27 +463,27 @@ class BundledGraphManager {
     return index;
   }
 
-  async #buildSources(extracts, region, bounds, key, { signal, onProgress }) {
+  async #buildSources(extracts, region, bounds, key, { signal, onProgress, waitWhilePaused }) {
     const finalDirectory = this.graphDirectory(key);
     if (await this.#readGraph(key, { verifyTiles: true })) return;
     const downloads = [];
     for (const [index, extract] of extracts.entries()) {
+      await waitWhilePaused?.();
       if (signal?.aborted) throw abortError();
       const downloadPath = path.join(this.rootDir, 'extracts', `${extractKey(extract)}.osm.pbf`);
-      onProgress?.({ phase: 'download', extractName: extract.name,
-        sourceIndex: index + 1, sourceCount: extracts.length,
-        message: `Downloading OpenStreetMap roads for ${extract.name} (${index + 1}/${extracts.length})…` });
       const report = (progress) => onProgress?.({ ...progress, extractName: extract.name,
-        sourceIndex: index + 1, sourceCount: extracts.length,
-        message: progress.message || (progress.totalBytes
-          ? `Downloading ${extract.name} (${index + 1}/${extracts.length}): ${Math.round(progress.bytes / progress.totalBytes * 100)}%`
-          : `Downloading ${extract.name} (${index + 1}/${extracts.length}): ${Math.round(progress.bytes / 1024 ** 2)} MB`) });
+        regionId: region.id, sourceIndex: index + 1, sourceCount: extracts.length,
+        message: progress.message || (progress.phase === 'downloaded'
+          ? `Downloaded ${extract.name}`
+          : `Downloading ${extract.name} (${index + 1}/${extracts.length})…`) });
       const downloaded = extract.query
-        ? await this.downloadNearby(extract, downloadPath, { signal, onProgress: report,
+        ? await this.downloadNearby(extract, downloadPath, { signal, onProgress: report, waitWhilePaused,
           clipExtract: this.clipExtract, binaryPath: this.clipperPath })
-        : await this.downloadExtract(extract.url, downloadPath, { signal, onProgress: report });
+        : await this.downloadExtract(extract.url, downloadPath, { signal, onProgress: report, waitWhilePaused });
       downloads.push(downloaded);
     }
+    await waitWhilePaused?.();
+    if (signal?.aborted) throw abortError();
     assertMatchingExtractDates(downloads);
     await assertMatchingSnapshots(downloads, this.clipperPath, this.readSnapshot, signal);
     if (signal?.aborted) throw abortError();
@@ -564,7 +564,7 @@ class BundledGraphManager {
       a.url.localeCompare(b.url)) : [this.selectExtract(index, [region], { marginKm })];
   }
 
-  async ensureGraphs(regions, { signal, onProgress, preferRegional = false } = {}) {
+  async ensureGraphs(regions, { signal, onProgress, waitWhilePaused, preferRegional = false } = {}) {
     this.setRegions(regions);
     if (!(await this.runtimeAvailable())) {
       throw new Error(`The bundled Windows road engine cannot start: ${this.runtimeFailureReason || 'unsupported platform'}. Reinstall the desktop app.`);
@@ -577,6 +577,7 @@ class BundledGraphManager {
     if (!pending.length) return this.readHealth({ signal });
     let index;
     for (const region of pending) {
+      await waitWhilePaused?.();
       if (signal?.aborted) throw abortError();
       if (!preferRegional && region.radiusKm <= MAX_COMPACT_RADIUS_KM) {
         const nearby = compactExtract(region);
@@ -588,7 +589,7 @@ class BundledGraphManager {
         } else {
           onProgress?.({ phase: 'map-select', regionId: region.id, extractName: nearby.name,
             sourceCount: 1, message: `Preparing nearby driving roads for ${region.id} (${region.radiusKm} km)…` });
-          await this.#buildSources([nearby], region, nearby.bounds, key, { signal, onProgress });
+          await this.#buildSources([nearby], region, nearby.bounds, key, { signal, onProgress, waitWhilePaused });
         }
         await atomicJson(this.bindingFile(region), { schemaVersion: GRAPH_SCHEMA,
           regionKey: regionKey(region), graphKey: key });
@@ -617,7 +618,7 @@ class BundledGraphManager {
         sourceCount: extracts.length,
         message: `Using ${extracts.length} OpenStreetMap extract${extracts.length === 1 ? '' : 's'} for ${region.id}: ${extractName}` });
       try {
-        await this.#buildSources(extracts, region, bounds, key, { signal, onProgress });
+        await this.#buildSources(extracts, region, bounds, key, { signal, onProgress, waitWhilePaused });
       } catch (error) {
         if (extracts.length < 2 || error.code !== 'ROAD_SOURCE_DATE_MISMATCH') throw error;
         // Geofabrik subregions can update at different times. Reuse the
@@ -632,7 +633,7 @@ class BundledGraphManager {
         onProgress?.({ phase: 'map-select', regionId: region.id, extractName: single.name,
           sourceCount: 1,
           message: `Regional sources have different snapshot dates; using ${single.name} instead…` });
-        await this.#buildSources(extracts, region, bounds, key, { signal, onProgress });
+        await this.#buildSources(extracts, region, bounds, key, { signal, onProgress, waitWhilePaused });
       }
       await atomicJson(this.bindingFile(region), { schemaVersion: GRAPH_SCHEMA,
         regionKey: regionKey(region), graphKey: key });

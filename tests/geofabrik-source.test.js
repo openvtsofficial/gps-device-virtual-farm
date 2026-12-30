@@ -164,3 +164,136 @@ test('unsafe redirect, oversized content, bad checksum, and cancellation leave n
     assert.equal((await fs.readdir(folder)).filter((name) => name.endsWith('.part')).length, 0);
   } finally { await fs.rm(folder, { recursive: true, force: true }); }
 });
+
+const latest = 'https://download.geofabrik.de/asia/india-latest.osm.pbf';
+const dated = latest.replace('latest', '261012');
+const pbf = Buffer.concat([Buffer.alloc(1024, 0x34), Buffer.alloc(1024, 0x45)]);
+const checksum = createHash('md5').update(pbf).digest('hex');
+
+function splitPbf(headers = {}) {
+  return new Response(new ReadableStream({ start(controller) {
+    controller.enqueue(pbf.subarray(0, 1024));
+    controller.enqueue(pbf.subarray(1024));
+    controller.close();
+  } }), { headers: { 'content-length': String(pbf.length), ...headers } });
+}
+
+async function stopAfterFirstChunk(destination, { url = latest, headers, stop = true } = {}) {
+  const controller = new AbortController();
+  const events = [];
+  await assert.rejects(downloadGeofabrikExtract(latest, destination, {
+    signal: controller.signal,
+    fetchImpl: async (target) => target === url ? splitPbf(headers)
+      : new Response(null, { status: 302, headers: { location: url } }),
+    onProgress: (event) => {
+      events.push(event);
+      if (event.bytes === 1024) controller.abort(stop ? { code: 'ROAD_STOPPED' } : undefined);
+    }
+  }), { name: 'AbortError' });
+  assert.equal(events[0].canPause, true);
+  assert.equal(events[0].bytes, 0);
+  assert.equal(events[0].totalBytes, pbf.length);
+  return events.at(-1);
+}
+
+test('a regional pause preserves the prefix until resume and cache hits emit no transfers', async (t) => {
+  const root = await makeFixtureDirectory();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const destination = path.join(root, 'region.osm.pbf');
+  const entered = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const events = [];
+  let paused = false;
+  const options = {
+    fetchImpl: async (url) => url.endsWith('.md5') ? new Response(checksum) : splitPbf(),
+    onProgress(event) {
+      events.push(event);
+      if (event.phase === 'download' && event.bytes === 1024) paused = true;
+    },
+    waitWhilePaused() {
+      if (paused) {
+        entered.resolve();
+        return resume.promise;
+      }
+    }
+  };
+  const transfer = downloadGeofabrikExtract(latest, destination, options);
+  await entered.promise;
+  assert.deepEqual(await fs.readFile(`${destination}.part`), pbf.subarray(0, 1024));
+  paused = false;
+  resume.resolve();
+  await transfer;
+  assert.deepEqual(await fs.readFile(destination), pbf);
+  assert.equal(events.at(-1).phase, 'downloaded');
+  events.length = 0;
+  assert.equal((await downloadGeofabrikExtract(latest, destination, options)).cached, true);
+  assert.deepEqual(events, []);
+});
+
+test('Stop resumes only a matching dated object or strong ETag with range and full checksum verification', async (t) => {
+  for (const url of [dated, latest]) {
+    const root = await makeFixtureDirectory();
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const destination = path.join(root, 'region.osm.pbf');
+    const headers = url === latest ? { etag: '"snapshot"' } : {};
+    const stopped = await stopAfterFirstChunk(destination, { url, headers });
+    assert.equal(stopped.canPause, false);
+    assert.equal(stopped.resumable, true);
+    assert.equal(stopped.bytes, 1024);
+    const events = [];
+    const result = await downloadGeofabrikExtract(latest, destination, {
+      fetchImpl: async (target, request) => {
+        if (target === `${url}.md5`) return new Response(checksum);
+        assert.equal(target, url);
+        assert.equal(request.headers.Range, 'bytes=1024-');
+        assert.equal(request.headers['If-Range'], headers.etag);
+        return new Response(pbf.subarray(1024), { status: 206, headers: { ...headers,
+          'content-range': 'bytes 1024-2047/2048', 'content-length': '1024' } });
+      },
+      onProgress: (event) => events.push(event)
+    });
+    assert.equal(events[0].bytes, 1024);
+    assert.equal(events[0].resumedBytes, 1024);
+    assert.equal(events[0].totalBytes, 2048);
+    assert.equal(result.sha256, createHash('sha256').update(pbf).digest('hex'));
+    assert.deepEqual(await fs.readFile(destination), pbf);
+    assert.equal((await fs.readdir(root)).length, 2);
+  }
+});
+
+test('no range prefix survives ordinary cancel, weak validators, or unsupported ranges', async (t) => {
+  const root = await makeFixtureDirectory();
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const destination = path.join(root, 'region.osm.pbf');
+  for (const options of [{ url: dated, stop: false }, { headers: { etag: 'W/"weak"' } },
+    { url: dated, headers: { 'accept-ranges': 'none' } }]) {
+    await stopAfterFirstChunk(destination, options);
+    assert.deepEqual(await fs.readdir(root), []);
+  }
+});
+
+test('a changed validator, malformed range, ignored range or corrupt local prefix safely restarts', async (t) => {
+  for (const condition of ['changed', 'bad range', 'ignored', 'corrupt']) {
+    const root = await makeFixtureDirectory();
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const destination = path.join(root, 'region.osm.pbf');
+    await stopAfterFirstChunk(destination, { headers: { etag: '"initial"' } });
+    if (condition === 'corrupt') await fs.writeFile(`${destination}.part`, Buffer.alloc(1024));
+    const requests = [];
+    const replacement = Buffer.alloc(2048, 0x55);
+    await downloadGeofabrikExtract(latest, destination, {
+      fetchImpl: async (target, request) => {
+        if (target.endsWith('.md5')) return new Response(createHash('md5').update(replacement).digest('hex'));
+        requests.push(Boolean(request.headers.Range));
+        if (request.headers.Range && condition !== 'ignored') {
+          return new Response(pbf.subarray(1024), { status: 206, headers: {
+            etag: condition === 'changed' ? '"new"' : '"initial"',
+            'content-range': condition === 'bad range' ? 'bytes 512-1535/2048' : 'bytes 1024-2047/2048' } });
+        }
+        return new Response(replacement, { headers: { 'content-length': '2048' } });
+      }
+    });
+    assert.deepEqual(requests, condition === 'ignored' ? [true] : condition === 'corrupt' ? [false] : [true, false]);
+    assert.deepEqual(await fs.readFile(destination), replacement);
+  }
+});

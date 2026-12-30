@@ -11,6 +11,7 @@ const { distanceMeters, coordinatesDigest, validateValhallaRoute } = require('..
 const { generateCandidates } = require('../src/road/candidate-planner');
 const { createNoveltyIndex, novelty } = require('../src/road/diversity-evaluator');
 const { evaluateCoverage } = require('../src/road/route-capacity');
+const { RoadPreparationProgress } = require('../src/main/road-preparation-progress');
 
 const region = { id: 'metro', centerLatitude: 28.6139, centerLongitude: 77.209,
   radiusKm: 50, fleetWeight: 1 };
@@ -589,6 +590,57 @@ test('incremental novelty agrees with full route comparison', () => {
   const index = createNoveltyIndex([a]);
   assert.equal(index.check(b).accepted, novelty(b, [a]).accepted);
   assert.equal(index.check(a).reason, 'exact-duplicate');
+});
+
+test('pausing local requests then stopping before road-class checks saves only verified tours', async (t) => {
+  const directory = await fs.mkdtemp(path.join(__dirname, '.gps-local-pause-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const store = new RoutePackStore(directory);
+  const controller = new AbortController();
+  const progress = new RoadPreparationProgress({ signal: controller.signal,
+    scope: 'test', store: { read: async () => null, write: async () => {} }, emit: () => {} });
+  await progress.start();
+  const beforeRequest = Promise.withResolvers();
+  const beforeTrace = Promise.withResolvers();
+  const requests = [];
+  let traces = 0;
+  const provider = retryFixtureProvider(async (candidate) => {
+    requests.push(candidate.digest);
+    if (requests.length === 2) assert.equal(progress.setPaused(true), true);
+    return fakeDirections(candidate);
+  });
+  const trace = provider.fetchRoadClasses;
+  provider.fetchRoadClasses = async (...args) => { traces += 1; return trace(...args); };
+  const coordinator = new RoutePreparationCoordinator({ store, provider });
+  const options = { regions: [{ ...region, radiusKm: 5 }], seed: 'test-pause',
+    targetRouteCount: 2000, stopAtUsableRouteCount: true, requireContinuousMotion: true,
+    requestedMoving: 1, requestedParked: 3, maxRequests: 8 };
+  const run = coordinator.prepare({ ...options, signal: controller.signal,
+    onProgress: (event) => {
+      progress.update(event);
+      if (event.phase === 'request' && !requests.length) assert.equal(progress.setPaused(true), true);
+    },
+    waitWhilePaused: () => {
+      if (progress.status.state === 'paused') (requests.length ? beforeTrace : beforeRequest).resolve();
+      return progress.waitWhilePaused();
+    }
+  });
+  await beforeRequest.promise;
+  assert.equal(requests.length, 0);
+  assert.equal(progress.setPaused(false), true);
+  await beforeTrace.promise;
+  assert.equal(traces, 1);
+  controller.abort(Object.assign(new Error('Road preparation stopped'),
+    { name: 'AbortError', code: 'ROAD_STOPPED' }));
+  const result = await run;
+  assert.equal(result.status, 'canceled');
+  assert.equal(result.attempts, 2);
+  assert.equal(result.savedRouteCount, 1);
+  assert.equal(traces, 1);
+  assert.equal((await store.loadPack(result.packDigests[0])).routes[0].sourceRequestDigest, requests[0]);
+  const resumed = await coordinator.prepare({ ...options, maxRequests: 1 });
+  assert.equal(resumed.savedRouteCount, 2);
+  assert.equal(requests[2], requests[1], 'interrupted attribution is eligible for a fresh verification');
 });
 
 test('canceling a local batch publishes accepted routes and a later action resumes', async (t) => {

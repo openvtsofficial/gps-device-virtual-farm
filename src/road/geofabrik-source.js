@@ -29,12 +29,18 @@ function allowedGeofabrikUrl(value, kind = 'pbf') {
   return url.href;
 }
 
-async function fetchGeofabrik(url, { fetchImpl = globalThis.fetch, signal, kind = 'pbf' } = {}) {
+async function fetchGeofabrik(url, { fetchImpl = globalThis.fetch, signal, kind = 'pbf', resume } = {}) {
   let current = allowedGeofabrikUrl(url, kind);
+  const headers = kind === 'pbf'
+    ? { Accept: 'application/octet-stream', 'Accept-Encoding': 'identity' }
+    : { Accept: 'text/plain' };
+  if (resume) {
+    headers.Range = `bytes=${resume.bytes}-`;
+    if (resume.etag) headers['If-Range'] = resume.etag;
+  }
   for (let redirects = 0; redirects <= 4; redirects += 1) {
     if (signal?.aborted) throw abortError();
-    const response = await fetchImpl(current, { redirect: 'manual', cache: 'no-store', signal,
-      headers: { Accept: kind === 'pbf' ? 'application/octet-stream' : 'text/plain' } });
+    const response = await fetchImpl(current, { redirect: 'manual', cache: 'no-store', signal, headers });
     if (!REDIRECT_STATUSES.has(response.status)) {
       if (!response.ok) {
         await response.body?.cancel().catch(() => {});
@@ -50,6 +56,63 @@ async function fetchGeofabrik(url, { fetchImpl = globalThis.fetch, signal, kind 
     current = allowedGeofabrikUrl(new URL(location, current).href, kind);
   }
   throw new Error('Too many Geofabrik redirects');
+}
+
+// Suspend the application deadline while the caller is paused. Keep at most
+// one read in flight and gate its result as well as the next read. A pause
+// arriving while read() was pending must not advance the saved byte offset.
+function downloadControl(signal, waitWhilePaused, timeoutMs) {
+  const timeout = new AbortController();
+  const combined = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
+  let timer;
+  let paused = false;
+  let deadline = performance.now() + timeoutMs;
+  const schedule = () => {
+    timer = null;
+    if (paused) return;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) timeout.abort();
+    else {
+      timer = setTimeout(schedule, Math.ceil(remaining));
+      timer.unref?.();
+    }
+  };
+  schedule();
+  const checkpoint = async () => {
+    if (combined.aborted) throw abortError();
+    const gate = waitWhilePaused?.();
+    if (gate?.then) {
+      const start = performance.now();
+      paused = true;
+      try { await gate; }
+      finally {
+        deadline += performance.now() - start;
+        paused = false;
+        if (!timer) schedule();
+      }
+    }
+    if (combined.aborted) throw abortError();
+  };
+  async function* chunks(response) {
+    const reader = response.body.getReader();
+    const cancel = () => reader.cancel().catch(() => {});
+    combined.addEventListener('abort', cancel, { once: true });
+    try {
+      while (true) {
+        await checkpoint();
+        const { done, value } = await reader.read();
+        await checkpoint();
+        if (done) return;
+        yield value;
+      }
+    } finally {
+      combined.removeEventListener('abort', cancel);
+      await cancel();
+      reader.releaseLock();
+    }
+  }
+  return { signal: combined, checkpoint, chunks, timedOut: () => timeout.signal.aborted,
+    close: () => clearTimeout(timer) };
 }
 
 async function readBounded(response, limitBytes) {
@@ -232,28 +295,30 @@ function selectGeofabrikExtract(index, regions, { marginKm = 10 } = {}) {
   return selected;
 }
 
-async function hashFile(file) {
-  const hash = createHash('sha256');
+async function hashFile(file, { signal, waitWhilePaused, sha256 = createHash('sha256'), md5 } = {}) {
   const handle = await fs.open(file, 'r');
   try {
     const buffer = Buffer.allocUnsafe(1024 * 1024);
     while (true) {
+      await waitWhilePaused?.();
+      if (signal?.aborted) throw abortError();
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
       if (!bytesRead) break;
-      hash.update(buffer.subarray(0, bytesRead));
+      sha256.update(buffer.subarray(0, bytesRead));
+      md5?.update(buffer.subarray(0, bytesRead));
     }
   } finally { await handle.close(); }
-  return hash.digest('hex');
+  return sha256.copy().digest('hex');
 }
 
-async function cachedDownload(destination, url, maxBytes) {
+async function cachedDownload(destination, url, maxBytes, options) {
   try {
     const metadata = JSON.parse(await fs.readFile(`${destination}.json`, 'utf8'));
     const stat = await fs.stat(destination);
     if (metadata.schemaVersion === 1 && metadata.sourceUrl === url &&
         Number.isInteger(metadata.bytes) && metadata.bytes > 0 && metadata.bytes <= maxBytes &&
         stat.isFile() && stat.size === metadata.bytes && /^[a-f0-9]{64}$/.test(metadata.sha256) &&
-        metadata.sha256 === await hashFile(destination)) return { ...metadata, path: destination, cached: true };
+        metadata.sha256 === await hashFile(destination, options)) return { ...metadata, path: destination, cached: true };
   } catch (error) {
     if (!['ENOENT', 'SyntaxError'].includes(error.code) && !(error instanceof SyntaxError)) throw error;
   }
@@ -284,8 +349,76 @@ function extractTooLargeError(sourceUrl, resolvedUrl, maxBytes, advertisedBytes,
   return error;
 }
 
+function strongTag(value) {
+  return typeof value === 'string' && /^"[\x21\x23-\x7e]{1,256}"$/.test(value) ? value : null;
+}
+
+function pinnedSource(sourceUrl, resolvedUrl, etag) {
+  if (typeof resolvedUrl !== 'string') return false;
+  // A dated Geofabrik object stays pinned across a rollover of the latest alias.
+  if (/-\d{6,8}\.osm\.pbf$/i.test(resolvedUrl)) {
+    return sourceUrl === resolvedUrl ||
+      sourceUrl === resolvedUrl.replace(/-\d{6,8}\.osm\.pbf$/i, '-latest.osm.pbf');
+  }
+  return sourceUrl === resolvedUrl && Boolean(strongTag(etag));
+}
+
+async function readStoppedDownload(file, sourceUrl, maxBytes) {
+  try {
+    const info = await fs.lstat(`${file}.json`);
+    if (!info.isFile() || info.size > 4096) return null;
+    const metadata = JSON.parse(await fs.readFile(`${file}.json`, 'utf8'));
+    const stat = await fs.lstat(file);
+    if (metadata?.sourceUrl === sourceUrl && stat.isFile() && stat.size === metadata.bytes &&
+        metadata.bytes > 0 && metadata.bytes <= metadata.totalBytes &&
+        Number.isSafeInteger(metadata.totalBytes) && metadata.totalBytes <= maxBytes &&
+        /^[a-f0-9]{64}$/.test(metadata.prefixSha256) &&
+        (metadata.etag === null || strongTag(metadata.etag)) &&
+        pinnedSource(sourceUrl, metadata.resolvedUrl, metadata.etag)) return metadata;
+  } catch (error) {
+    if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error;
+  }
+  return null;
+}
+
+async function openExtract(sourceUrl, resume, options) {
+  if (resume) {
+    // Reuse a complete prefix stopped just before the final checksum request.
+    if (resume.bytes === resume.totalBytes) {
+      return { resolvedUrl: resume.resolvedUrl, resumed: true, response: null };
+    }
+    let result;
+    try { result = await fetchGeofabrik(resume.resolvedUrl, { ...options, resume }); }
+    catch (error) {
+      // Expired snapshot or unsupported range. Fall back to one full request.
+      if (![404, 410, 412, 416].includes(error.status)) throw error;
+    }
+    if (result) {
+      const { response, resolvedUrl } = result;
+      const headers = response.headers;
+      // HTTP 200 in response to Range is an entire new object, never a suffix.
+      if (response.status === 200 && !headers.has('content-range')) return result;
+      if (response.status === 206 && resolvedUrl === resume.resolvedUrl &&
+          (!resume.etag || headers.get('etag') === resume.etag) &&
+          (!headers.has('content-encoding') || headers.get('content-encoding') === 'identity') &&
+          headers.get('content-range') === `bytes ${resume.bytes}-${resume.totalBytes - 1}/${resume.totalBytes}` &&
+          (!headers.has('content-length') ||
+            Number(headers.get('content-length')) === resume.totalBytes - resume.bytes)) {
+        return { ...result, resumed: true };
+      }
+      await response.body?.cancel().catch(() => {});
+    }
+  }
+  const result = await fetchGeofabrik(sourceUrl, options);
+  if (result.response.status !== 200 || result.response.headers.has('content-range')) {
+    await result.response.body?.cancel().catch(() => {});
+    throw new Error('Unexpected partial Geofabrik response');
+  }
+  return result;
+}
+
 async function downloadGeofabrikExtract(url, destination, { fetchImpl = globalThis.fetch, signal,
-  onProgress, maxBytes = DEFAULT_MAX_EXTRACT_BYTES } = {}) {
+  waitWhilePaused, onProgress, maxBytes = DEFAULT_MAX_EXTRACT_BYTES } = {}) {
   const sourceUrl = allowedGeofabrikUrl(url);
   if (typeof destination !== 'string' || !path.isAbsolute(destination) ||
       !destination.toLowerCase().endsWith('.osm.pbf') ||
@@ -294,78 +427,116 @@ async function downloadGeofabrikExtract(url, destination, { fetchImpl = globalTh
     throw new Error('Invalid Geofabrik download destination or byte limit');
   }
   if (signal?.aborted) throw abortError();
-  const cached = await cachedDownload(destination, sourceUrl, maxBytes);
+  const cached = await cachedDownload(destination, sourceUrl, maxBytes, { signal, waitWhilePaused });
   if (cached) return cached;
-  const timeout = AbortSignal.timeout(2 * 60 * 60 * 1000);
-  const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const { response, resolvedUrl } = await fetchGeofabrik(sourceUrl,
-    { fetchImpl, signal: combined, kind: 'pbf' });
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await response.body?.cancel().catch(() => {});
-    throw extractTooLargeError(sourceUrl, resolvedUrl, maxBytes, declared, null);
-  }
-  if (!response.body?.getReader) throw new Error('Road extract response is not streamable');
   await fs.mkdir(path.dirname(destination), { recursive: true });
-  const temporary = `${destination}.${randomUUID()}.part`;
-  const reader = response.body.getReader();
+  const temporary = `${destination}.part`;
+  const checkpointFile = `${temporary}.json`;
+  let saved = await readStoppedDownload(temporary, sourceUrl, maxBytes);
+  const control = downloadControl(signal, waitWhilePaused, 2 * 60 * 60 * 1000);
+  let keep = false;
   let bytes = 0;
-  let lastProgress = 0;
-  const sha256 = createHash('sha256');
-  const md5 = createHash('md5');
+  let sha256 = createHash('sha256');
+  let md5 = createHash('md5');
+  let pin;
+  let response;
+  let totalBytes = null;
   try {
-    const handle = await fs.open(temporary, 'wx');
-    try {
-      while (true) {
-        if (combined.aborted) throw abortError();
-        const { done, value } = await reader.read();
-        if (done) break;
-        bytes += value.byteLength;
-        if (bytes > maxBytes) {
-          throw extractTooLargeError(sourceUrl, resolvedUrl, maxBytes,
-            Number.isFinite(declared) && declared > 0 ? declared : null, bytes);
+    if (saved && saved.prefixSha256 !== await hashFile(temporary, { sha256, md5,
+      signal: control.signal, waitWhilePaused: control.checkpoint })) saved = null;
+    await control.checkpoint();
+    const opened = await openExtract(sourceUrl, saved, { fetchImpl, signal: control.signal });
+    response = opened.response;
+    const { resolvedUrl, resumed } = opened;
+    const declared = Number(response?.headers.get('content-length'));
+    if (declared > maxBytes) throw extractTooLargeError(sourceUrl, resolvedUrl, maxBytes, declared, null);
+    const encoding = response?.headers.get('content-encoding');
+    totalBytes = resumed ? saved.totalBytes :
+      (!encoding || encoding === 'identity') && Number.isSafeInteger(declared) && declared > 0 ? declared : null;
+    const etag = resumed ? saved.etag : strongTag(response.headers.get('etag'));
+    if (!resumed) {
+      saved = null;
+      await fs.rm(temporary, { force: true });
+      await fs.rm(checkpointFile, { force: true });
+      sha256 = createHash('sha256');
+      md5 = createHash('md5');
+    } else bytes = saved.bytes;
+    if (totalBytes && pinnedSource(sourceUrl, resolvedUrl, etag) &&
+        response?.headers.get('accept-ranges') !== 'none') {
+      pin = { sourceUrl, resolvedUrl, totalBytes, etag };
+    }
+    if (response) {
+      if (!response.body?.getReader) throw new Error('Road extract response is not streamable');
+      const transfer = { phase: 'download', totalBytes, canPause: true, resumable: Boolean(pin),
+        ...(resumed ? { resumedBytes: bytes } : {}) };
+      onProgress?.({ ...transfer, bytes });
+      let lastProgress = 0;
+      const handle = await fs.open(temporary, resumed ? 'a' : 'wx');
+      try {
+        for await (const chunk of control.chunks(response)) {
+          if (bytes + chunk.byteLength > maxBytes) {
+            throw extractTooLargeError(sourceUrl, resolvedUrl, maxBytes, totalBytes, bytes + chunk.byteLength);
+          }
+          if (totalBytes && bytes + chunk.byteLength > totalBytes) throw new Error('Unexpected road extract size');
+          await handle.writeFile(chunk);
+          bytes += chunk.byteLength;
+          sha256.update(chunk);
+          md5.update(chunk);
+          if (onProgress && Date.now() - lastProgress >= 250) {
+            await control.checkpoint();
+            onProgress({ ...transfer, bytes });
+            lastProgress = Date.now();
+          }
         }
-        const chunk = Buffer.from(value);
-        for (let written = 0; written < chunk.length;) {
-          const result = await handle.write(chunk, written, chunk.length - written);
-          if (!result.bytesWritten) throw new Error('Could not write road extract');
-          written += result.bytesWritten;
-        }
-        sha256.update(chunk);
-        md5.update(chunk);
-        if (onProgress && Date.now() - lastProgress >= 250) {
-          onProgress({ phase: 'download', bytes, totalBytes: Number.isFinite(declared) && declared > 0 ? declared : null });
-          lastProgress = Date.now();
-        }
-      }
-      await handle.sync();
-    } finally { await handle.close(); }
-    if (bytes < 1024 || (Number.isFinite(declared) && declared > 0 && bytes !== declared)) {
+        await handle.sync();
+      } finally { await handle.close(); }
+    }
+    if (bytes < 1024 || (totalBytes !== null && bytes !== totalBytes)) {
       throw new Error('Road extract download is incomplete');
     }
     // Resolve the dated URL before checking the adjacent checksum. The `-latest`
     // alias can advance during a long download; the dated object remains pinned.
     const checksumUrl = allowedGeofabrikUrl(`${resolvedUrl}.md5`, 'md5');
+    await control.checkpoint();
     const { response: checksumResponse } = await fetchGeofabrik(checksumUrl,
-      { fetchImpl, signal: combined, kind: 'md5' });
+      { fetchImpl, signal: control.signal, kind: 'md5' });
     const checksumText = (await readBounded(checksumResponse, 1024)).toString('utf8').trim();
+    await control.checkpoint();
     const match = /^([a-f0-9]{32})(?:\s+\S+)?$/i.exec(checksumText);
     if (!match || match[1].toLowerCase() !== md5.digest('hex')) {
       throw new Error('Road extract checksum does not match Geofabrik');
     }
     const metadata = { schemaVersion: 1, sourceUrl, resolvedUrl,
-      sha256: sha256.digest('hex'), md5: match[1].toLowerCase(), bytes,
+      sha256: sha256.copy().digest('hex'), md5: match[1].toLowerCase(), bytes,
       downloadedAtUtc: new Date().toISOString() };
     const published = await publishExtract(temporary, destination, metadata);
-    onProgress?.({ phase: 'downloaded', bytes, totalBytes: bytes });
+    onProgress?.({ phase: 'downloaded', bytes, totalBytes: bytes, canPause: false,
+      ...(resumed ? { resumedBytes: saved.bytes } : {}) });
     return published;
+  } catch (error) {
+    if (signal?.reason?.code === 'ROAD_STOPPED') {
+      try {
+        if (pin && bytes) {
+          await fs.rm(checkpointFile, { force: true });
+          await fs.writeFile(checkpointFile, JSON.stringify({ ...pin, bytes,
+            prefixSha256: sha256.digest('hex') }), { flag: 'wx', flush: true });
+          keep = true;
+        } else if (saved) keep = true;
+      } finally {
+        onProgress?.({ phase: 'download', bytes: bytes || saved?.bytes || 0,
+          totalBytes: totalBytes || saved?.totalBytes || null, resumable: keep, canPause: false });
+      }
+    }
+    if (signal?.aborted) throw abortError();
+    if (control.timedOut()) throw new Error('Regional map download timed out');
+    throw error;
   } finally {
-    await reader.cancel().catch(() => {});
-    reader.releaseLock();
-    await fs.rm(temporary, { force: true });
+    control.close();
+    await response?.body?.cancel().catch(() => {});
+    if (!keep) await Promise.all([temporary, checkpointFile].map((file) => fs.rm(file, { force: true })));
   }
 }
 
 module.exports = { INDEX_URL, MAX_INDEX_BYTES, DEFAULT_MAX_EXTRACT_BYTES,
   allowedGeofabrikUrl, regionBounds, geometryContainsBounds, selectGeofabrikExtract,
-  loadGeofabrikIndex, downloadGeofabrikExtract, cachedDownload, publishExtract, hashFile };
+  loadGeofabrikIndex, downloadGeofabrikExtract, cachedDownload, publishExtract, hashFile, downloadControl };

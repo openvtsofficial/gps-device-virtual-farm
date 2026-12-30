@@ -35,13 +35,81 @@
       <section class="hero-section" aria-labelledby="pageTitle">
         <div>
           <div class="eyebrow">VIRTUAL GPS DEVICE ENVIRONMENT</div>
-          <h1 id="pageTitle">Load-test your GPS platform before real devices arrive.</h1>
+          <h1 id="pageTitle"><span>Load-test your GPS platform before real devices arrive.</span><span class="road-page-title">Fleet simulator</span></h1>
           <p>Open real TCP connections, complete GT06 login handshakes, and transmit continuous, coherent vehicle data.</p>
         </div>
         <div id="runtimeStatus" class="runtime-status idle" aria-live="polite">
           <span class="status-dot"></span>
           <span id="runtimeStatusText">Ready</span>
         </div>
+      </section>
+
+      <section id="roadPreparationPanel" class="road-preparation-panel" aria-labelledby="roadPreparationTitle" hidden>
+        <div class="road-work">
+          <div class="road-preparation-heading">
+            <div>
+              <h2 id="roadPreparationTitle">Real roads</h2>
+              <span id="roadRegionSummary" class="road-region-summary"></span>
+            </div>
+            <span id="roadPreparationBadge" class="road-preparation-badge" role="status">Not started</span>
+          </div>
+          <ol class="road-preparation-steps" aria-label="Preparation stages">
+            <li id="roadMapStep">Download map</li>
+            <li id="roadGraphStep">Build road graph</li>
+            <li id="roadRoutesStep">Verify routes</li>
+          </ol>
+          <p id="preparationProgress" class="road-preparation-detail" role="status" aria-live="polite">Choose a region, then build its local road library.</p>
+          <div id="roadStageProgress" class="road-stage-progress" hidden>
+            <div class="road-progress-label"><span id="roadStageProgressLabel">Downloading map</span><strong id="roadStageProgressValue"></strong></div>
+            <div id="roadStageTrack" class="road-progress-track" role="progressbar" aria-label="Current preparation stage"><span id="roadStageBar"></span></div>
+          </div>
+          <div id="roadTargetProgress" class="road-target-progress">
+            <div class="road-progress-label"><strong id="roadTargetLabel">Optional library goal</strong><strong id="roadRouteCount">0 / 2,000</strong></div>
+            <div id="roadRouteTrack" class="road-progress-track" role="progressbar" aria-label="Verified routes" aria-valuemin="0" aria-valuemax="2000" aria-valuenow="0"><span id="roadRouteBar"></span></div>
+            <span id="roadRoutePercent" class="road-route-percent">0% of optional goal</span>
+          </div>
+          <div id="transferStats" class="transfer-stats" hidden>
+            <span id="downloadSpeedGroup">Speed <strong id="downloadSpeed"></strong></span>
+            <span>Elapsed <strong id="downloadElapsed"></strong></span>
+            <span id="downloadEtaGroup">File ETA <strong id="downloadEta"></strong></span>
+          </div>
+          <p id="roadPreparationEta" class="road-preparation-eta"></p>
+          <p id="roadFleetReadiness" class="road-fleet-readiness" role="status"></p>
+          <p id="roadPreparationAdvice" class="road-preparation-advice" hidden></p>
+          <div id="roadInlineStatus" class="road-inline-status" hidden>
+            <span id="roadInlineStatusText" class="visually-hidden"></span>
+            <button id="prepareRoadButton" class="text-button" type="button">Prepare road routes</button>
+          </div>
+          <div class="road-preparation-actions" id="roadPreparationActions" hidden>
+            <button id="pauseRoadButton" class="secondary-button" type="button">Pause</button>
+            <button id="stopRoadButton" class="secondary-button" type="button">Stop</button>
+            <button id="useSavedRoutesButton" class="secondary-button" type="button" hidden>Stop &amp; check routes</button>
+            <button id="cancelPreparationButton" class="secondary-button" type="button">Cancel</button>
+          </div>
+          <p id="transferHelp" class="transfer-help" hidden></p>
+          <p id="lastPreparation" class="transfer-help" hidden></p>
+          <details id="routeDetails" class="route-details">
+            <summary>Preparation details</summary>
+            <div class="road-preparation-metrics">
+              <div><span>Attempts this run</span><strong id="roadAttemptCount">0</strong></div>
+              <div><span>Verified this run</span><strong id="roadAcceptedCount">0</strong></div>
+              <div><span>Skipped this run</span><strong id="roadSkippedCount">0</strong></div>
+            </div>
+            <p id="roadPreparationSearch" class="road-preparation-search" hidden></p>
+            <p id="roadPreparationMix" class="road-preparation-mix" hidden></p>
+            <p id="roadPreparationSavedNote" class="transfer-help"></p>
+          </details>
+        </div>
+        <aside class="road-storage" aria-labelledby="storageTitle">
+          <div class="road-preparation-heading">
+            <h3 id="storageTitle">Offline road data</h3>
+            <button id="manageRoadStorageButton" type="button" class="text-button" aria-haspopup="dialog">Manage</button>
+          </div>
+          <div class="storage-totals"><strong id="storageUsed">Checking…</strong><span id="storageFree"></span></div>
+          <div id="storageBar" class="storage-bar" aria-hidden="true"></div>
+          <div id="storageCategories" class="storage-categories"></div>
+          <p id="storageNote" class="transfer-help"></p>
+        </aside>
       </section>
 
       <section class="workspace-grid">
@@ -84,53 +152,6 @@
               </div>
             </div>
           </div>
-
-          <div id="roadInlineStatus" class="road-inline-status" role="status" aria-live="polite" hidden>
-            <span class="road-inline-dot" aria-hidden="true"></span>
-            <span id="roadInlineStatusText">Checking local roads…</span>
-            <button id="prepareRoadButton" class="text-button" type="button">Prepare road routes</button>
-          </div>
-
-          <section id="roadPreparationPanel" class="road-preparation-panel" aria-labelledby="roadPreparationTitle" hidden>
-            <div class="road-preparation-heading">
-              <div>
-                <span class="section-kicker">LOCAL ROAD LIBRARY</span>
-                <h3 id="roadPreparationTitle">Route preparation</h3>
-              </div>
-              <span id="roadPreparationBadge" class="road-preparation-badge">Not started</span>
-            </div>
-            <p id="roadRegionSummary" class="road-region-summary"></p>
-            <ol class="road-preparation-steps" aria-label="Preparation stages">
-              <li id="roadMapStep">Download map</li>
-              <li id="roadGraphStep">Build road graph</li>
-              <li id="roadRoutesStep">Verify routes</li>
-            </ol>
-            <p id="preparationProgress" class="road-preparation-detail" role="status" aria-live="polite">Choose a region, then build its local road library.</p>
-            <div id="roadStageProgress" class="road-stage-progress" hidden>
-              <div class="road-progress-label"><span id="roadStageProgressLabel">Downloading map</span><span id="roadStageProgressValue"></span></div>
-              <div id="roadStageTrack" class="road-progress-track" role="progressbar" aria-label="Current preparation stage"><span id="roadStageBar"></span></div>
-            </div>
-            <div id="roadTargetProgress" class="road-target-progress">
-              <div class="road-progress-label"><strong id="roadTargetLabel">Optional library goal</strong><strong id="roadRouteCount">0 / 2,000</strong></div>
-              <div id="roadRouteTrack" class="road-progress-track" role="progressbar" aria-label="Verified routes" aria-valuemin="0" aria-valuemax="2000" aria-valuenow="0"><span id="roadRouteBar"></span></div>
-              <span id="roadRoutePercent" class="road-route-percent">0% of optional goal</span>
-            </div>
-            <div class="road-preparation-actions" id="roadPreparationActions" hidden>
-              <button id="cancelPreparationButton" class="secondary-button" type="button" hidden>Pause and save</button>
-              <button id="useSavedRoutesButton" class="secondary-button" type="button" hidden>Pause and check saved routes</button>
-            </div>
-            <p id="roadFleetReadiness" class="road-fleet-readiness" role="status" aria-live="polite">Routes can be used before the optional library goal when they support this fleet.</p>
-            <div class="road-preparation-metrics">
-              <div><span>Attempts this run</span><strong id="roadAttemptCount">0</strong></div>
-              <div><span>Verified this run</span><strong id="roadAcceptedCount">0</strong></div>
-              <div><span>Skipped this run</span><strong id="roadSkippedCount">0</strong></div>
-            </div>
-            <p id="roadPreparationSearch" class="road-preparation-search" hidden></p>
-            <p id="roadPreparationMix" class="road-preparation-mix" hidden></p>
-            <p id="roadPreparationEta" class="road-preparation-eta">Time remaining: estimating…</p>
-            <p id="roadPreparationAdvice" class="road-preparation-advice" hidden></p>
-            <p id="roadPreparationSavedNote" class="road-preparation-actions">Verified routes are saved locally and reused when you continue.</p>
-          </section>
 
           <div class="target-row">
             <div>
@@ -248,6 +269,37 @@
       </footer>
     </main>
 
+    <dialog id="roadStorageDialog" class="settings-modal road-storage-dialog" aria-labelledby="storageDialogTitle">
+      <div class="modal-heading">
+        <div>
+          <span class="section-kicker">LOCAL STORAGE</span>
+          <h2 id="storageDialogTitle">Offline road data</h2>
+        </div>
+        <button id="closeStorageButton" class="modal-close" type="button" aria-label="Close offline road data" autofocus>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"></path></svg>
+        </button>
+      </div>
+      <div class="storage-totals"><strong id="storageDialogTotal"></strong><span id="storageDialogFree"></span></div>
+      <div id="storageDialogBar" class="storage-bar" aria-hidden="true"></div>
+      <div id="storageDialogCategories" class="storage-categories"></div>
+      <h3 id="storageAreasLabel">Saved areas</h3>
+      <ul id="storageAreas" aria-labelledby="storageAreasLabel"></ul>
+      <h3>Clear data for all areas</h3>
+      <div class="storage-option">
+        <div><strong>Downloads only</strong><p>Keep built maps, routes and positions.</p></div>
+        <button id="clearDownloadsButton" class="secondary-button" type="button" disabled>Clear downloads</button>
+      </div>
+      <div class="storage-option">
+        <div><strong>Downloads and built maps</strong><p>Keep verified routes and saved positions.</p></div>
+        <button id="clearMapsButton" class="secondary-button" type="button" disabled>Clear maps</button>
+      </div>
+      <div class="storage-option">
+        <div><strong>All offline road data</strong><p>Also remove routes and saved vehicle positions.</p></div>
+        <button id="clearAllRoadsButton" class="secondary-button" type="button" disabled>Clear all</button>
+      </div>
+      <p id="storageFeedback" role="status"></p>
+    </dialog>
+
     <div id="settingsModal" class="modal-backdrop" hidden>
       <section class="settings-modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
         <div class="modal-heading">
@@ -255,6 +307,7 @@
             <span class="section-kicker">CONFIGURATION</span>
             <h2 id="settingsTitle">Transmission settings</h2>
           </div>
+          <button id="settingsStorageButton" type="button" class="text-button" aria-haspopup="dialog">Offline road data</button>
           <button id="closeSettingsButton" class="modal-close" type="button" aria-label="Close settings">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 7 10 10M17 7 7 17"></path></svg>
           </button>

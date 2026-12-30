@@ -2,7 +2,140 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 const { RoadPreparationProgress } = require('../src/main/road-preparation-progress');
+const { RoadPreparationStatusStore } = require('../src/main/road-preparation-status-store');
+
+async function transferFixture(t) {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'gps-road-progress-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const scope = 'e'.repeat(64);
+  const store = new RoadPreparationStatusStore(directory);
+  const controller = new AbortController();
+  const events = [];
+  let clock = 1_000;
+  const progress = new RoadPreparationProgress({ store, scope,
+    signal: controller.signal, now: () => clock, emit: (event) => events.push(event),
+    onPersistenceError: (error) => assert.fail(error) });
+  await progress.start();
+  return { controller, progress, latest: () => events.at(-1), read: () => store.read(scope),
+    advance: (ms) => { clock += ms; } };
+}
+
+test('pause gates download work and excludes paused time from elapsed time and transfer rate',
+  { timeout: 3000 }, async (t) => {
+    const { progress, latest, advance } = await transferFixture(t);
+    assert.equal(progress.setPaused(true), false);
+    const sample = { phase: 'download', canPause: true, totalBytes: 2000 };
+    progress.update({ ...sample, bytes: 0 });
+    advance(1000);
+    progress.update({ ...sample, bytes: 500 });
+    assert.equal(latest().transfer.bytesPerSecond, 500);
+    assert.equal(latest().transfer.etaMs, 3000);
+    assert.equal(progress.setPaused(true), true);
+    assert.equal(latest().state, 'paused');
+    assert.equal(latest().transfer.bytesPerSecond, 0);
+    assert.equal(latest().transfer.etaMs, null);
+    let continued = false;
+    const waiting = progress.waitWhilePaused().then(() => { continued = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(continued, false);
+    advance(300_000);
+    assert.equal(progress.setPaused(false), true);
+    await waiting;
+    assert.equal(latest().elapsedMs, 1000);
+    advance(1000);
+    progress.update({ ...sample, bytes: 1000 });
+    assert.equal(latest().elapsedMs, 2000);
+    assert.equal(latest().transfer.bytesPerSecond, 500);
+    assert.equal(latest().transfer.etaMs, 2000);
+    progress.update({ phase: 'build' });
+    assert.equal(latest().transfer.bytesPerSecond, 0);
+    assert.equal(latest().transfer.etaMs, null);
+    assert.equal(progress.setPaused(true), false);
+    await progress.finish({ status: 'ready' });
+  });
+
+test('download estimates need fresh samples and reset across stalls and new sources', async (t) => {
+  const { progress, latest, advance, read } = await transferFixture(t);
+  const nearby = { phase: 'download', sourceIndex: 1, sourceCount: 1,
+    extractName: 'Nearby', estimatedTotalBytes: 1000, decoded: true };
+  progress.update({ ...nearby, bytes: 0 });
+  advance(500);
+  progress.update({ ...nearby, bytes: 100 });
+  assert.equal(latest().transfer.etaMs, null);
+  advance(500);
+  progress.update({ ...nearby, bytes: 200 });
+  assert.equal(latest().transfer.bytesPerSecond, 200);
+  assert.equal(latest().transfer.etaMs, 4000);
+  assert.equal(latest().transfer.totalBytes, null);
+  advance(9000);
+  progress.update({ ...nearby, bytes: 200 });
+  assert.equal(latest().transfer.bytesPerSecond, 0);
+  assert.equal(latest().transfer.etaMs, null);
+  const resumed = { phase: 'download', extractName: 'Regional',
+    resumedBytes: 2500, totalBytes: 5000, resumable: true };
+  progress.update({ ...resumed, bytes: 2500 });
+  assert.equal(latest().transfer.etaMs, null);
+  advance(1000);
+  progress.update({ ...resumed, bytes: 3000 });
+  assert.equal(latest().transfer.bytesPerSecond, 500);
+  assert.equal(latest().transfer.etaMs, 4000);
+  progress.update({ ...nearby, bytes: 0 });
+  advance(2000);
+  progress.update({ ...nearby, phase: 'downloaded', bytes: 1200, totalBytes: 1200 });
+  assert.equal(latest().transfer.complete, true);
+  assert.equal(latest().transfer.bytesPerSecond, 0);
+  assert.equal(latest().transfer.estimatedTotalBytes, null);
+  assert.equal(latest().transfer.etaMs, null);
+  await progress.finish({ status: 'ready' });
+  const { transfer } = await read();
+  assert.equal(transfer.decoded, true);
+  assert.equal(transfer.bytesPerSecond, undefined);
+  assert.equal(transfer.etaMs, undefined);
+});
+
+test('aborting while paused releases waiters, and only Stop retains transfer progress',
+  { timeout: 3000 }, async (t) => {
+    for (const stopped of [true, false]) {
+      const { controller, progress, latest, advance, read } = await transferFixture(t);
+      progress.update({ phase: 'saved', routeCount: 9 });
+      progress.update({ phase: 'download', bytes: 2500, totalBytes: 5000,
+        canPause: true, resumable: true, resumedBytes: 2000 });
+      assert.equal(progress.setPaused(true), true);
+      const reason = Object.assign(new Error(stopped ? 'Stopped' : 'Canceled'),
+        { code: stopped ? 'ROAD_STOPPED' : 'ROAD_CANCELED' });
+      const waiters = [progress.waitWhilePaused(), progress.waitWhilePaused()];
+      advance(30_000);
+      controller.abort(reason);
+      await Promise.all(waiters.map((waiter) => assert.rejects(waiter, { code: reason.code })));
+      await progress.fail(reason, true);
+      assert.equal(progress.setPaused(false), false);
+      assert.equal(latest().canPause, false);
+      assert.equal(latest().elapsedMs, 0);
+      const saved = await read();
+      assert.equal(saved.state, stopped ? 'stopped' : 'canceled');
+      assert.equal(saved.resumeAvailable, stopped);
+      assert.equal(saved.savedRouteCount, 9);
+      assert.equal(saved.transfer?.bytes, stopped ? 2500 : undefined);
+    }
+  });
+
+test('stopping a paused route build releases the gate and preserves its saved routes', async (t) => {
+  const { progress, latest, advance, read } = await transferFixture(t);
+  advance(2500);
+  progress.update({ phase: 'saved', routeCount: 12 });
+  assert.equal(progress.setPaused(true), true);
+  const waiting = progress.waitWhilePaused();
+  advance(60_000);
+  await progress.finish({ status: 'stopped', savedRouteCount: 12, resumeAvailable: true });
+  await waiting;
+  assert.equal(latest().state, 'stopped');
+  assert.equal(latest().elapsedMs, 2500);
+  assert.equal((await read()).savedRouteCount, 12);
+});
 
 test('route ETA needs measured accepted progress and stops when progress stalls', async () => {
   let clock = 1_000;
