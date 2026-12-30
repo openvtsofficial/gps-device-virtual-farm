@@ -9,43 +9,10 @@ const test = require('node:test');
 const { RoadCheckpointStore } = require('../src/main/road-checkpoint-store');
 const { SimulatorController } = require('../src/main/simulator-controller');
 const { RoutePackStore } = require('../src/road/route-pack-store');
-const { coordinatesDigest, distanceMeters } = require('../src/road/route-validator');
+const { distanceMeters } = require('../src/road/route-validator');
+const { fixtureRoute, decodeLocation, distanceToRouteMeters } = require('./road-fixture');
 const { FrameDecoder, buildAck, decodeImeiBcd } = require('../src/simulator/gt06');
-
-function fixtureRoute() {
-  // A closed, validated geometry fixture. Its coordinates do not assert that
-  // the path is an actual public road; this test verifies cached playback.
-  const points = [
-    { latitude: 28.610, longitude: 77.200 },
-    { latitude: 28.610, longitude: 77.202 },
-    { latitude: 28.612, longitude: 77.202 },
-    { latitude: 28.612, longitude: 77.200 },
-    { latitude: 28.610, longitude: 77.200 }
-  ];
-  const cumulativeMeters = [0];
-  for (let index = 1; index < points.length; index += 1) {
-    cumulativeMeters.push(cumulativeMeters.at(-1) +
-      distanceMeters(points[index - 1], points[index]));
-  }
-  return {
-    id: 'fixture-loop', regionId: 'default', family: 'urban',
-    closedLoop: true, points, cumulativeMeters,
-    lengthMeters: cumulativeMeters.at(-1),
-    digest: coordinatesDigest(points),
-    parkedAnchors: [0, 2]
-  };
-}
-
-function decodeLocation(frame) {
-  assert.equal(frame.protocol, 0x12);
-  const courseStatus = frame.data.readUInt16BE(17);
-  return {
-    latitude: frame.data.readUInt32BE(8) / 1_800_000 * (courseStatus & 0x0400 ? 1 : -1),
-    longitude: frame.data.readUInt32BE(12) / 1_800_000 * (courseStatus & 0x0800 ? -1 : 1),
-    speedKph: frame.data[16],
-    valid: Boolean(courseStatus & 0x1000)
-  };
-}
+const { generateImei } = require('../src/simulator/imei');
 
 async function createReceiver() {
   const connections = [];
@@ -101,7 +68,7 @@ function checkpointIdentity(seed, packDigest) {
   };
 }
 
-test('worker loads cached pack and resumes a moving IMEI after clean stop',
+test('worker sends moving and parked GT06 fixes on the cached route over TCP and resumes on restart',
   { timeout: 5_000 }, async (t) => {
     const dataDirectory = await fs.mkdtemp(path.join(__dirname, '.road-worker-'));
     const receiver = await createReceiver();
@@ -114,20 +81,21 @@ test('worker loads cached pack and resumes a moving IMEI after clean stop',
     });
 
     const packStore = new RoutePackStore(path.join(dataDirectory, 'road-routes'));
+    const route = fixtureRoute('fixture-loop', 28.61, 77.20, 0.002);
     const packDigest = await packStore.writePack({
       region: { id: 'default', centerLatitude: 28.611, centerLongitude: 77.201,
         radiusKm: 5, fleetWeight: 1 },
-      routes: [fixtureRoute()],
+      routes: [route],
       provider: { id: 'offline-fixture', costing: 'auto' },
       sourceRequests: 0
     });
     const scenarioSeed = 'worker-offline-checkpoint';
     const config = {
       host: '127.0.0.1', port: receiver.port,
-      deviceCount: 1, movingPercent: 100,
+      deviceCount: 4, movingPercent: 25,
       connectionRatePerSecond: 1_000,
       connectTimeoutMs: 500, loginAckTimeoutMs: 500,
-      movingIntervalMs: 100, parkedIntervalMs: 300_000,
+      movingIntervalMs: 100, parkedIntervalMs: 150,
       heartbeatIntervalMs: 60_000, metricsIntervalMs: 100,
       movementMode: 'real-road', scenarioSeed,
       road: { selectedRoutePackDigests: [packDigest],
@@ -137,14 +105,30 @@ test('worker loads cached pack and resumes a moving IMEI after clean stop',
 
     const started = await controller.start(config, { dataDirectory });
     assert.equal(started.movingDevices, 1);
+    assert.equal(started.parkedDevices, 3);
     assert.equal(started.roadRoutesUsed, 1);
     const initialStore = new RoadCheckpointStore(dataDirectory, identity);
     const initial = await initialStore.load();
     assert.equal(initial.generation, 1);
     const firstCursor = initial.states[0].cursorMeters;
-    await waitFor(() => receiver.connections[0]?.locations.length >= 5);
-    assert.equal(receiver.connections[0].imei, '358988888800001');
-    assert.ok(receiver.connections[0].locations.every((point) => point.valid));
+    const movingImei = '358988888800001';
+    await waitFor(() => receiver.connections.length === 4 &&
+      receiver.connections.every(({ imei, locations }) =>
+        locations.length >= (imei === movingImei ? 8 : 2)));
+    const parked = [];
+    for (const { imei, locations } of receiver.connections) {
+      assert.ok(locations.every((point) => point.valid && distanceToRouteMeters(point, route) < 0.15));
+      if (imei === movingImei) {
+        assert.ok(distanceMeters(locations[0], locations.at(-1)) > 0.1);
+        assert.ok(locations.at(-1).speedKph > 0);
+      } else {
+        assert.ok(locations.every((point) => point.speedKph === 0 &&
+          point.latitude === locations[0].latitude && point.longitude === locations[0].longitude));
+        assert.ok(parked.every((point) => distanceMeters(point, locations[0]) >= 50));
+        parked.push(locations[0]);
+      }
+    }
+    assert.equal(parked.length, 3);
 
     const firstStop = await controller.stop();
     assert.equal(firstStop.online, 0);
@@ -157,9 +141,9 @@ test('worker loads cached pack and resumes a moving IMEI after clean stop',
     assert.equal(progress.routePackDigest, packDigest);
 
     await controller.start(config, { dataDirectory });
-    await waitFor(() => receiver.connections[1]?.locations.length >= 1);
-    const firstAfterRestart = receiver.connections[1].locations[0];
-    assert.equal(receiver.connections[1].imei, progress.imei);
+    const resumed = () => receiver.connections.slice(4).find(({ imei }) => imei === progress.imei);
+    await waitFor(() => resumed()?.locations.length >= 1);
+    const firstAfterRestart = resumed().locations[0];
     assert.ok(Math.abs(firstAfterRestart.latitude - progress.lastQueuedLatitude) < 1e-6);
     assert.ok(Math.abs(firstAfterRestart.longitude - progress.lastQueuedLongitude) < 1e-6);
     assert.equal(firstAfterRestart.speedKph, 0);
@@ -167,4 +151,74 @@ test('worker loads cached pack and resumes a moving IMEI after clean stop',
     assert.equal(logs.filter((entry) => entry.source === 'Checkpoint' &&
       entry.level === 'error').length, 0);
     await controller.stop();
+  });
+
+test('road worker resumes matching IMEIs and releases obsolete parking slots on 100 → 40 → 100 resize',
+  { timeout: 15_000 }, async (t) => {
+    const dataDirectory = await fs.mkdtemp(path.join(__dirname, '.road-resize-'));
+    const receiver = await createReceiver();
+    const controller = new SimulatorController();
+    t.after(async () => {
+      await controller.stop().catch(() => {});
+      await receiver.close();
+      await fs.rm(dataDirectory, { recursive: true, force: true });
+    });
+
+    // Eight separated loops fit 75 parked vehicles, but cannot keep the
+    // fifteen vacated positions reserved when those IMEIs start moving.
+    const store = new RoutePackStore(path.join(dataDirectory, 'road-routes'));
+    const digest = await store.writePack({
+      region: { id: 'default', centerLatitude: 28.61, centerLongitude: 77.2,
+        radiusKm: 5, fleetWeight: 1 },
+      routes: Array.from({ length: 8 }, (_, index) =>
+        fixtureRoute(`block-${index}`, 28.61 + index * 0.005, 77.2, 0.0025)),
+      provider: { id: 'offline-fixture', costing: 'auto' },
+      sourceRequests: 0
+    });
+    const scenarioSeed = 'resize';
+    const identity = checkpointIdentity(scenarioSeed, digest);
+    const config = {
+      host: '127.0.0.1', port: receiver.port, movingPercent: 25,
+      connectionRatePerSecond: 1_000, movementMode: 'real-road', scenarioSeed,
+      road: { selectedRoutePackDigests: [digest], requireEnterpriseDiversityGate: true }
+    };
+    let previous = [];
+    for (const deviceCount of [100, 40, 100]) {
+      const offset = receiver.connections.length;
+      const started = await controller.start({ ...config, deviceCount }, { dataDirectory });
+      assert.equal(started.movingDevices, deviceCount / 4);
+      const initial = await new RoadCheckpointStore(dataDirectory, identity).load();
+      assert.equal(initial.states.length, deviceCount);
+      const parked = [];
+      for (const [index, state] of initial.states.entries()) {
+        assert.equal(state.imei, generateImei(index));
+        assert.equal(state.moving, index < deviceCount / 4);
+        assert.equal(Boolean(state.parkedAnchor), !state.moving);
+        if (previous[index]?.moving === state.moving) {
+          assert.deepEqual(state, previous[index], 'unchanged role keeps its exact checkpoint');
+        } else {
+          assert.equal(state.lastQueuedWallUtcMs, 0, 'new or changed role gets a fresh assignment');
+        }
+        if (!state.moving) {
+          const point = { latitude: state.lastQueuedLatitude, longitude: state.lastQueuedLongitude };
+          assert.ok(parked.every((other) => distanceMeters(point, other) >= 50));
+          parked.push(point);
+        }
+      }
+      await waitFor(() => receiver.connections.length === offset + deviceCount &&
+        receiver.connections.slice(offset).every(({ locations }) => locations.length > 0), 4_000);
+      await controller.stop();
+      const checkpoints = new RoadCheckpointStore(dataDirectory, identity);
+      previous = (await checkpoints.load()).states;
+      assert.ok(previous.every((state) => state.lastQueuedWallUtcMs > 0));
+      // Lookup must use the IMEI even for out-of-order snapshots. A stale
+      // record for a retired device must not be validated as a live vehicle.
+      await checkpoints.save([...previous].reverse().concat({ imei: generateImei(500), moving: false }));
+      await checkpoints.close();
+    }
+    const corrupt = new RoadCheckpointStore(dataDirectory, identity);
+    await corrupt.save([{ ...previous[0], moving: 'invalid' }, ...previous.slice(1)]);
+    await corrupt.close();
+    await assert.rejects(controller.start({ ...config, deviceCount: 100 }, { dataDirectory }),
+      /Invalid road checkpoint role/);
   });

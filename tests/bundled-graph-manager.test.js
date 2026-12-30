@@ -92,6 +92,55 @@ test('bundled graph manager rejects stale region bindings', async (t) => {
   await assert.rejects(manager.resolveGraph(region.id), /unavailable/);
 });
 
+test('compact maps skip the regional index, reuse local graphs, and require opt-in for large downloads', async (t) => {
+  const paths = await fixture(t);
+  const small = { ...region, radiusKm: 10 };
+  const calls = [];
+  const manager = new BundledGraphManager({
+    ...paths, probeRuntime: async () => {},
+    loadIndex: async () => { calls.push('index'); return { type: 'FeatureCollection', features: [] }; },
+    selectCover: () => [],
+    selectExtract: () => ({ id: 'test', url: 'https://download.geofabrik.de/test.osm.pbf', name: 'Test' }),
+    downloadExtract: async (_url, destination) => {
+      calls.push('regional');
+      await fs.writeFile(destination, 'regional PBF');
+      return { path: destination, sha256: 'b'.repeat(64) };
+    },
+    downloadNearby: async (extract, destination) => {
+      calls.push('compact');
+      assert.match(extract.query, /highway/);
+      await fs.mkdir(path.dirname(destination), { recursive: true });
+      await fs.writeFile(destination, 'compact PBF');
+      return { path: destination, sha256: 'a'.repeat(64) };
+    },
+    clipExtract: async ({ sourcePath, destinationPath }) => {
+      calls.push('clip');
+      await fs.copyFile(sourcePath, destinationPath);
+    },
+    buildGraph: async ({ configPath, pbfPath }) => {
+      calls.push(await fs.readFile(pbfPath, 'utf8'));
+      const config = JSON.parse(await fs.readFile(configPath, 'utf8'));
+      await fs.writeFile(path.join(config.mjolnir.tile_dir, '0.gph'), 'tile');
+      await fs.writeFile(config.mjolnir.admin,
+        Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.alloc(84)]));
+    }
+  });
+  const first = await manager.ensureGraphs([small]);
+  await manager.ensureGraphs([small]);
+  const inner = { ...small, radiusKm: 3, centerLatitude: small.centerLatitude + 0.01 };
+  assert.equal((await manager.ensureGraphs([inner])).version, first.version);
+  assert.equal((await manager.ensureGraphs([small])).version, first.version);
+  assert.deepEqual(calls, ['compact', 'compact PBF']);
+  const full = await manager.ensureGraphs([small], { preferRegional: true });
+  assert.notEqual(first.version, full.version);
+  assert.deepEqual(calls.slice(2), ['index', 'regional', 'clip', 'regional PBF']);
+  assert.equal((await manager.ensureGraphs([small])).version, full.version);
+  assert.equal(calls.length, 6);
+  manager.downloadNearby = async () => { throw new Error('Overpass unavailable'); };
+  await assert.rejects(manager.ensureGraphs([{ ...small, centerLatitude: 43 }]), /Overpass unavailable/);
+  assert.equal(calls.length, 6, 'a failed compact request must not fetch a full region');
+});
+
 test('bundled graph manager downloads, clips, merges, and caches a multi-extract road graph', async (t) => {
   const paths = await fixture(t);
   const northern = { id: 'asia/india/northern-zone', name: 'Northern Zone',

@@ -1,6 +1,6 @@
 'use strict';
 
-const { createRegionZones, validateRegions } = require('./region-planner');
+const { createRegionZones, validateRegions, sameRegion } = require('./region-planner');
 const { CELL_METERS, footprint, summarizeDiversity } = require('./diversity-evaluator');
 const { distanceMeters } = require('./route-validator');
 const { countUniqueParkedPositionCapacity,
@@ -28,10 +28,7 @@ function evaluateCoverage(packs, { regions, movingDevices = 0, parkedDevices = 0
       !Number.isFinite(minSpacingMeters) || minSpacingMeters < 20 || minSpacingMeters > 1000) {
     throw new Error('Invalid road coverage capacity request');
   }
-  const matchingPacks = packs.filter((pack) => normalized.some((region) =>
-    pack.region?.id === region.id && pack.region.centerLatitude === region.centerLatitude &&
-    pack.region.centerLongitude === region.centerLongitude && pack.region.radiusKm === region.radiusKm &&
-    pack.region.fleetWeight === region.fleetWeight));
+  const matchingPacks = packs.filter((pack) => normalized.some((region) => sameRegion(pack.region, region)));
   const routeList = matchingPacks.flatMap((pack) => pack.routes || []);
   const parkedCapacity = (selectedPacks, selectedRoutes, requested) => {
     if (requested === 0 || selectedRoutes.length === 0 ||

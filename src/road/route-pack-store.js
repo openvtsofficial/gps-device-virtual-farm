@@ -4,6 +4,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { coordinatesDigest, chooseRouteAnchors, distanceMeters, sha256 } = require('./route-validator');
+const { sameRegion } = require('./region-planner');
 
 const SCHEMA_VERSION = 2;
 const ATTRIBUTION = '© OpenStreetMap contributors\n';
@@ -212,6 +213,7 @@ class RoutePackStore {
 
   async #selectPack(regionId, digest) {
     const current = await this.#readIndex();
+    if (current?.selected[regionId] === digest) return;
     const selected = { ...(current?.selected || {}), [regionId]: digest };
     const payload = JSON.stringify({ schemaVersion: 1, selected, checksum: sha256(stableJson(selected)) });
     await fs.mkdir(this.rootDir, { recursive: true });
@@ -386,6 +388,34 @@ class RoutePackStore {
     return pack;
   }
 
+  async restoreSelection(regions, preferred = []) {
+    // A single-region setup always has the ID "default", even after a move.
+    // Inspect manifests first, then verify only matching geometry. A damaged
+    // generation may have an older, intact predecessor in the same folder.
+    const restored = [];
+    let remaining = MAX_ACTIVE_ROUTE_POINTS;
+    for (const region of regions) {
+      const summaries = await this.listPackSummaries(region.id);
+      const matches = summaries.filter((entry) => sameRegion(entry.region, region))
+        .sort((a, b) => Number(preferred.includes(b.digest)) - Number(preferred.includes(a.digest)) ||
+          b.routeCount - a.routeCount);
+      for (const entry of matches) {
+        let pack;
+        try { pack = await this.loadPack(entry.digest, region.id, { pointBudget: remaining }); }
+        catch (error) {
+          if (error.code && error.code !== 'ENOENT') throw error;
+          continue;
+        }
+        remaining -= pack.pointCount;
+        await this.#selectPack(region.id, entry.digest);
+        restored.push(entry.digest);
+        break;
+      }
+    }
+    // Partial selections can seed further preparation, never transmission.
+    return restored.length === regions.length ? restored : [];
+  }
+
   async listPacks(regionId, { includeHistorical = false, pointBudget = MAX_ACTIVE_ROUTE_POINTS } = {}) {
     if (!Number.isInteger(pointBudget) || pointBudget < 0 || pointBudget > MAX_ACTIVE_ROUTE_POINTS) {
       throw new Error('Invalid active geometry point budget');
@@ -477,7 +507,7 @@ class RoutePackStore {
               new Set(manifest.routes.map((route) => route.digest)).size !== manifest.routes.length) {
             throw new Error('manifest contains duplicate routes');
           }
-          summaries.push({ digest: entry.name, regionId: id, routeCount: manifest.routes.length,
+          summaries.push({ digest: entry.name, regionId: id, region: manifest.region, routeCount: manifest.routes.length,
             generatedAtUtc: manifest.generatedAtUtc, sourceRequests: manifest.sourceRequests,
             selected, integrity: 'manifest-verified' });
         } catch (error) {

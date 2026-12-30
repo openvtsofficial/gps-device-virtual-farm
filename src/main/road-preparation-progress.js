@@ -50,7 +50,11 @@ class RoadPreparationProgress {
     const gained = last.count - first.count;
     const duration = last.at - first.at;
     if (gained < 3 || duration < 5_000 || duration <= 0) return null;
-    const remaining = Math.max(0, this.status.targetRouteCount - this.status.routeCount);
+    const target = this.status.minimumUsableRouteCount || this.status.targetRouteCount;
+    // The first fleet check may need more roads. There is no reliable ETA
+    // between that check and actual drive / parking coverage.
+    if (this.status.minimumUsableRouteCount && this.status.routeCount >= target) return null;
+    const remaining = Math.max(0, target - this.status.routeCount);
     const estimate = remaining * duration / gained;
     return Number.isFinite(estimate) && estimate <= 24 * 60 * 60 * 1000
       ? Math.round(estimate) : null;

@@ -9,6 +9,7 @@ const { validateRegions } = require('./region-planner');
 const { loadGeofabrikIndex, selectGeofabrikExtract, regionBounds,
   downloadGeofabrikExtract } = require('./geofabrik-source');
 const { selectGeofabrikCover } = require('./geofabrik-cover');
+const { compactExtract, downloadCompactRoads, MAX_COMPACT_RADIUS_KM } = require('./compact-road-source');
 const configTemplate = require('./valhalla-config-template.json');
 
 const ENGINE_VERSION = '3.9.1';
@@ -303,6 +304,7 @@ class BundledGraphManager {
     selectExtract = selectGeofabrikExtract,
     selectCover = selectGeofabrikCover,
     downloadExtract = downloadGeofabrikExtract,
+    downloadNearby = downloadCompactRoads,
     buildGraph = runNativeBuild, clipExtract = runNativeClip, mergeExtracts = runNativeMerge,
     readSnapshot = readNativeSnapshot,
     probeRuntime = probeNativeRuntime } = {}) {
@@ -317,6 +319,7 @@ class BundledGraphManager {
     this.selectExtract = selectExtract;
     this.selectCover = selectCover;
     this.downloadExtract = downloadExtract;
+    this.downloadNearby = downloadNearby;
     this.buildGraph = buildGraph;
     this.clipExtract = clipExtract;
     this.mergeExtracts = mergeExtracts;
@@ -394,6 +397,32 @@ class BundledGraphManager {
     } catch { return null; }
   }
 
+  async #coveringGraph(bounds, signal) {
+    // A smaller radius or nearby base can use the same graph. Keep the new
+    // route library separate so it still gets its own radius and fleet checks.
+    let entries;
+    try { entries = await fs.readdir(path.join(this.rootDir, 'graphs'), { withFileTypes: true }); }
+    catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    const candidates = [];
+    for (const entry of entries) {
+      if (signal?.aborted) throw abortError();
+      if (!entry.isDirectory()) continue;
+      const graph = await this.#readGraph(entry.name);
+      const box = graph?.clipBounds;
+      if (!Array.isArray(box) || box.length !== 4 || !box.every(Number.isFinite) ||
+          box[0] > bounds[0] || box[1] > bounds[1] || box[2] < bounds[2] || box[3] < bounds[3]) continue;
+      candidates.push(graph);
+    }
+    for (const { key } of candidates.sort((a, b) => a.tileBytes - b.tileBytes)) {
+      if (signal?.aborted) throw abortError();
+      if (await this.#readGraph(key, { verifyTiles: true })) return key;
+    }
+    return null;
+  }
+
   async readHealth({ signal } = {}) {
     if (signal?.aborted) throw abortError();
     if (!(await this.runtimeAvailable())) return { ready: false,
@@ -444,13 +473,15 @@ class BundledGraphManager {
       onProgress?.({ phase: 'download', extractName: extract.name,
         sourceIndex: index + 1, sourceCount: extracts.length,
         message: `Downloading OpenStreetMap roads for ${extract.name} (${index + 1}/${extracts.length})…` });
-      const downloaded = await this.downloadExtract(extract.url, downloadPath, {
-        signal, onProgress: (progress) => onProgress?.({ ...progress, extractName: extract.name,
-          sourceIndex: index + 1, sourceCount: extracts.length,
-          message: progress.totalBytes
-            ? `Downloading ${extract.name} (${index + 1}/${extracts.length}): ${Math.round(progress.bytes / progress.totalBytes * 100)}%`
-            : `Downloading ${extract.name} (${index + 1}/${extracts.length}): ${Math.round(progress.bytes / 1024 ** 2)} MB` })
-      });
+      const report = (progress) => onProgress?.({ ...progress, extractName: extract.name,
+        sourceIndex: index + 1, sourceCount: extracts.length,
+        message: progress.message || (progress.totalBytes
+          ? `Downloading ${extract.name} (${index + 1}/${extracts.length}): ${Math.round(progress.bytes / progress.totalBytes * 100)}%`
+          : `Downloading ${extract.name} (${index + 1}/${extracts.length}): ${Math.round(progress.bytes / 1024 ** 2)} MB`) });
+      const downloaded = extract.query
+        ? await this.downloadNearby(extract, downloadPath, { signal, onProgress: report,
+          clipExtract: this.clipExtract, binaryPath: this.clipperPath })
+        : await this.downloadExtract(extract.url, downloadPath, { signal, onProgress: report });
       downloads.push(downloaded);
     }
     assertMatchingExtractDates(downloads);
@@ -462,6 +493,11 @@ class BundledGraphManager {
       const clippedPaths = [];
       for (const [index, extract] of extracts.entries()) {
         if (signal?.aborted) throw abortError();
+        if (extract.query) {
+          // The compact cache already contains a validated regional PBF.
+          clippedPaths.push(downloads[index].path);
+          continue;
+        }
         const clippedPath = path.join(stage, extracts.length === 1
           ? 'regional.osm.pbf' : `regional-${index}.osm.pbf`);
         onProgress?.({ phase: 'clip', extractName: extract.name, regionId: region.id,
@@ -494,7 +530,7 @@ class BundledGraphManager {
       if (!(await hasAdminDatabase(path.join(stage, 'admin.sqlite')))) {
         throw new Error('Valhalla did not build a valid administrative road database');
       }
-      await fs.rm(regionalPath, { force: true });
+      if (!extracts[0].query) await fs.rm(regionalPath, { force: true });
       await atomicJson(path.join(stage, 'config.json'), graphConfig(finalDirectory));
       const manifest = { schemaVersion: GRAPH_SCHEMA, key,
         engineVersion: ENGINE_VERSION,
@@ -528,20 +564,40 @@ class BundledGraphManager {
       a.url.localeCompare(b.url)) : [this.selectExtract(index, [region], { marginKm })];
   }
 
-  async ensureGraphs(regions, { signal, onProgress } = {}) {
+  async ensureGraphs(regions, { signal, onProgress, preferRegional = false } = {}) {
     this.setRegions(regions);
     if (!(await this.runtimeAvailable())) {
       throw new Error(`The bundled Windows road engine cannot start: ${this.runtimeFailureReason || 'unsupported platform'}. Reinstall the desktop app.`);
     }
     const pending = [];
     for (const region of this.regions) {
-      if (!(await this.#readBinding(region, { verifyTiles: true }))) pending.push(region);
+      const binding = await this.#readBinding(region, { verifyTiles: true });
+      if (!binding || (preferRegional && binding.graph.extractId?.startsWith('nearby-'))) pending.push(region);
     }
     if (!pending.length) return this.readHealth({ signal });
-    onProgress?.({ phase: 'map-index', message: 'Finding the regional OpenStreetMap download…' });
-    const index = await this.#loadCachedIndex(signal);
+    let index;
     for (const region of pending) {
       if (signal?.aborted) throw abortError();
+      if (!preferRegional && region.radiusKm <= MAX_COMPACT_RADIUS_KM) {
+        const nearby = compactExtract(region);
+        const cached = await this.#coveringGraph(nearby.bounds, signal);
+        const key = cached || graphKey(nearby, region, nearby.bounds);
+        if (cached) {
+          onProgress?.({ phase: 'graph-ready', regionId: region.id,
+            message: `A saved road map covers ${region.id}. Checking routes locally…` });
+        } else {
+          onProgress?.({ phase: 'map-select', regionId: region.id, extractName: nearby.name,
+            sourceCount: 1, message: `Preparing nearby driving roads for ${region.id} (${region.radiusKm} km)…` });
+          await this.#buildSources([nearby], region, nearby.bounds, key, { signal, onProgress });
+        }
+        await atomicJson(this.bindingFile(region), { schemaVersion: GRAPH_SCHEMA,
+          regionKey: regionKey(region), graphKey: key });
+        continue;
+      }
+      if (!index) {
+        onProgress?.({ phase: 'map-index', message: 'Finding the regional OpenStreetMap download…' });
+        index = await this.#loadCachedIndex(signal);
+      }
       const marginKm = Math.min(50, Math.max(10, region.radiusKm * 0.3));
       const bounds = regionBounds(region, marginKm);
       let extracts;
@@ -551,6 +607,7 @@ class BundledGraphManager {
         // A cached index may predate a newly added region; refresh it once.
         const fresh = await this.loadIndex({ signal });
         await atomicJson(path.join(this.rootDir, 'geofabrik-index.json'), fresh);
+        index = fresh;
         selectedIndex = fresh;
         extracts = this.#selectSources(fresh, region, marginKm);
       }

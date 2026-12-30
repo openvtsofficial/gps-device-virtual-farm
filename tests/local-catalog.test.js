@@ -23,6 +23,9 @@ test('a wide metro catalog needs genuine 80 km intercity routes for its mix', ()
   assert.equal(catalogTargetReady(2000, 2000,
     { cityRoutes: 800, regionalRoutes: 300, intercityRoutes: 0 },
     [{ ...region, radiusKm: 20 }]), true);
+  assert.equal(catalogTargetReady(2000, 2000,
+    { cityRoutes: 2000, regionalRoutes: 0, intercityRoutes: 0 },
+    [{ ...region, radiusKm: 5 }]), true);
 });
 
 function encodeNumber(number) {
@@ -225,6 +228,153 @@ function retryFixtureProvider(fetchRoute) {
       classCounts: { residential: 3, primary: 1 } })
   };
 }
+
+test('first pass verifies only the tours this fleet needs and reuses the durable pack', async (t) => {
+  for (const radiusKm of [2, 5, 50]) {
+    const directory = await fs.mkdtemp(path.join(__dirname, '.gps-fleet-tours-'));
+    t.after(() => fs.rm(directory, { recursive: true, force: true }));
+    const store = new RoutePackStore(directory);
+    const candidates = [];
+    const coordinator = new RoutePreparationCoordinator({ store,
+      provider: retryFixtureProvider(async (candidate) => {
+        candidates.push(candidate);
+        return fakeDirections(candidate);
+      }) });
+    const options = { regions: [{ ...region, radiusKm }], seed: 'default',
+      targetRouteCount: 2000, maxRequests: 4000, stopAtUsableRouteCount: true,
+      requireContinuousMotion: true, requestedMoving: 25, requestedParked: 75 };
+    const initial = await coordinator.prepare(options);
+    assert.equal(initial.status, 'usable');
+    assert.equal(initial.coverage.ready, true);
+    assert.equal(initial.coverage.parkedPositionCapacity, 75);
+    assert.equal(initial.minimumUsableRouteCount, 3);
+    assert.equal(initial.attemptBudget, 96);
+    assert.equal(initial.savedRouteCount, candidates.length);
+    assert.ok(initial.attempts >= 3 && initial.attempts < 30);
+    const pack = await store.loadPack(initial.packDigests[0]);
+    assert.equal(pack.routes.length, candidates.length);
+    assert.ok(pack.routes.every((route) => route.closedLoop && route.roadClassSummary));
+    const cached = await coordinator.prepare(options);
+    assert.equal(cached.status, 'usable');
+    assert.equal(cached.attempts, 0);
+    assert.deepEqual(cached.packDigests, initial.packDigests);
+    const larger = await coordinator.prepare({ ...options, requestedMoving: 5000, maxRequests: 0 });
+    assert.equal(larger.status, 'incomplete');
+    assert.equal(larger.minimumUsableRouteCount, 200);
+    assert.equal(larger.coverage.ready, false);
+    if (radiusKm === 5) {
+      const initialDigests = new Set(candidates.map((candidate) => candidate.digest));
+      const expanded = await coordinator.prepare({ ...options, stopAtUsableRouteCount: false,
+        maxRequests: 3 });
+      assert.ok(expanded.savedRouteCount > initial.savedRouteCount);
+      assert.equal(expanded.minimumUsableRouteCount, 0);
+      assert.ok(candidates.slice(initial.attempts).every((candidate) => !initialDigests.has(candidate.digest)));
+      assert.equal((await store.loadPack(initial.packDigests[0])).routes.length, initial.savedRouteCount);
+    }
+  }
+});
+
+test('reaching a count cannot bypass checked parking capacity or compact map bounds', async (t) => {
+  const directory = await fs.mkdtemp(path.join(__dirname, '.gps-fleet-capacity-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  let calls = 0;
+  const reasons = [];
+  const coordinator = new RoutePreparationCoordinator({ store: new RoutePackStore(directory),
+    provider: retryFixtureProvider(async (candidate) => {
+      const response = fakeDirections(candidate);
+      if (++calls === 1) {
+        const [start, destination] = candidate.locations;
+        const outside = { latitude: region.centerLatitude + 0.022, longitude: region.centerLongitude };
+        const detour = [...interpolate(start, outside), ...interpolate(outside, destination).slice(1)];
+        response.trip.legs[0] = { shape: encodePolyline6(detour),
+          summary: { length: (distanceMeters(start, outside) + distanceMeters(outside, destination)) / 1000 } };
+      }
+      return response;
+    }) });
+  const result = await coordinator.prepare({
+    regions: [{ ...region, radiusKm: 2 }], seed: 'compact', targetRouteCount: 3,
+    maxRequests: 4, stopAtUsableRouteCount: true, requireContinuousMotion: true,
+    requestedMoving: 1, requestedParked: 500,
+    onProgress: (event) => { if (event.phase === 'rejected') reasons.push(event.reason); }
+  });
+  assert.deepEqual(reasons, ['Route leaves requested region']);
+  assert.equal(result.savedRouteCount, 3);
+  assert.equal(result.status, 'request-limit');
+  assert.equal(result.coverage.ready, false);
+  assert.ok(result.coverage.parkedPositionCapacity < 500);
+});
+
+test('first pass on a sparse map bounds work and resumes with fresh proposals', async (t) => {
+  const directory = await fs.mkdtemp(path.join(__dirname, '.gps-fleet-sparse-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const proposals = new Set();
+  const coordinator = new RoutePreparationCoordinator({ store: new RoutePackStore(directory),
+    provider: retryFixtureProvider(async (candidate) => {
+      proposals.add(candidate.digest);
+      throw Object.assign(new Error('No drivable road near waypoint'), { status: 400 });
+    }) });
+  const options = { regions: [region], requestedMoving: 1, requestedParked: 3,
+    maxRequests: 4000, targetRouteCount: 2000,
+    stopAtUsableRouteCount: true, requireContinuousMotion: true };
+  const first = await coordinator.prepare(options);
+  assert.equal(first.status, 'request-limit');
+  assert.equal(first.attempts, 96);
+  assert.equal(first.savedRouteCount, 0);
+  const next = await coordinator.prepare({ ...options, maxRequests: 2 });
+  assert.equal(next.attempts, 2);
+  assert.equal(proposals.size, 98);
+});
+
+test('a large fleet on a sparse compact map stops after three limited searches', async (t) => {
+  const directory = await fs.mkdtemp(path.join(__dirname, '.gps-fleet-compact-stall-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const coordinator = new RoutePreparationCoordinator({ store: new RoutePackStore(directory),
+    provider: retryFixtureProvider(async () => {
+      throw Object.assign(new Error('No drivable road near waypoint'), { status: 400 });
+    }) });
+  const options = { regions: [{ ...region, radiusKm: 5 }], requestedMoving: 5000,
+    requestedParked: 15000, targetRouteCount: 2000, maxRequests: 4000,
+    stopAtUsableRouteCount: true, requireContinuousMotion: true };
+  const result = await coordinator.prepare(options);
+  assert.equal(result.status, 'search-stalled');
+  assert.equal(result.attemptBudget, 300);
+  assert.equal(result.attempts, 96);
+  assert.equal(result.coverage.ready, false);
+  assert.equal((await coordinator.prepare(options)).attempts, 0);
+});
+
+test('a weighted fleet resumes the missing region without requesting more routes for a ready one', async (t) => {
+  const directory = await fs.mkdtemp(path.join(__dirname, '.gps-fleet-regions-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const regions = [
+    { ...region, radiusKm: 5, fleetWeight: 0.75 },
+    { ...region, id: 'second', centerLatitude: 30, radiusKm: 5, fleetWeight: 0.25 }
+  ];
+  const calls = [];
+  let blockSecond = true;
+  const coordinator = new RoutePreparationCoordinator({ store: new RoutePackStore(directory),
+    provider: retryFixtureProvider(async (candidate) => {
+      calls.push(candidate.regionId);
+      if (candidate.regionId === 'second' && blockSecond) {
+        throw Object.assign(new Error('No drivable road near waypoint'), { status: 400 });
+      }
+      return fakeDirections(candidate);
+    }) });
+  const options = { regions, requestedMoving: 4, requestedParked: 12, seed: 'multi',
+    targetRouteCount: 2000, stopAtUsableRouteCount: true, requireContinuousMotion: true };
+  const partial = await coordinator.prepare({ ...options, maxRequests: 10 });
+  assert.equal(partial.status, 'request-limit');
+  assert.equal(partial.packDigests.length, 1);
+  assert.equal(partial.coverage.regions[0].deficits.length, 0);
+  calls.length = 0;
+  blockSecond = false;
+  const resumed = await coordinator.prepare({ ...options, maxRequests: 12 });
+  assert.equal(resumed.status, 'usable');
+  assert.equal(resumed.packDigests.length, 2);
+  assert.equal(resumed.coverage.ready, true);
+  assert.ok(resumed.packDigests.includes(partial.packDigests[0]));
+  assert.ok(calls.length > 0 && calls.every((id) => id === 'second'));
+});
 
 test('local routing retries two transient 503 failures before accepting the same candidate', async (t) => {
   const directory = await fs.mkdtemp(path.join(__dirname, '.gps-local-retry-success-'));

@@ -53,4 +53,10 @@ function pointInRegion(point, region, allowanceKm = 0) {
     (region.radiusKm + allowanceKm) * 1000;
 }
 
-module.exports = { validateRegions, createRegionZones, pointInRegion };
+function sameRegion(a, b) {
+  return a?.id === b.id && a.centerLatitude === b.centerLatitude &&
+    a.centerLongitude === b.centerLongitude && a.radiusKm === b.radiusKm &&
+    a.fleetWeight === b.fleetWeight;
+}
+
+module.exports = { validateRegions, createRegionZones, pointInRegion, sameRegion };

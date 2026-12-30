@@ -43,16 +43,32 @@ function parseSeconds(args) {
 function fixtureRoute(index) {
   const row = Math.floor(index / 20);
   const column = index % 20;
-  const latitude = 28.4 + row * 0.03;
-  const longitude = 76.9 + column * 0.03;
-  const span = 0.014;
-  const points = [
+  // Provide enough city-road length and vertices for 15,000 parked devices.
+  // The real allocator adds anchors about every kilometre, on city routes only.
+  const latitude = 28.4 + row * 0.06;
+  const longitude = 76.9 + column * 0.06;
+  const span = 0.045;
+  const family = ['local', 'urban', 'suburban'][index % 3];
+  const corners = [
     { latitude, longitude },
     { latitude, longitude: longitude + span },
     { latitude: latitude + span, longitude: longitude + span },
     { latitude: latitude + span, longitude },
     { latitude, longitude }
   ];
+  const points = [];
+  const stepsPerSide = 80;
+  for (let side = 0; side < corners.length - 1; side += 1) {
+    const start = corners[side];
+    const end = corners[side + 1];
+    for (let step = 0; step < stepsPerSide; step += 1) {
+      points.push({
+        latitude: start.latitude + (end.latitude - start.latitude) * step / stepsPerSide,
+        longitude: start.longitude + (end.longitude - start.longitude) * step / stepsPerSide
+      });
+    }
+  }
+  points.push(corners.at(-1));
   const cumulativeMeters = [0];
   for (let point = 1; point < points.length; point += 1) {
     cumulativeMeters.push(cumulativeMeters.at(-1) +
@@ -64,13 +80,13 @@ function fixtureRoute(index) {
   return Object.freeze({
     id: `fixture-${String(index + 1).padStart(3, '0')}`,
     regionId: 'fixture-region',
-    family: index % 3 === 0 ? 'local' : index % 3 === 1 ? 'urban' : 'suburban',
+    family,
     closedLoop: true,
     points,
     cumulativeMeters,
     lengthMeters: cumulativeMeters.at(-1),
     digest: coordinatesDigest(points),
-    parkedAnchors: Object.freeze([0, 2])
+    parkedAnchors: Object.freeze(family === 'suburban' ? [] : [0, 2 * stepsPerSide])
   });
 }
 
@@ -80,7 +96,7 @@ function fixturePack() {
     Object.freeze({ routeId: route.id, pointIndex,
       latitude: route.points[pointIndex].latitude,
       longitude: route.points[pointIndex].longitude }))));
-  const digest = createHash('sha256').update('fixture-only-road-20k-v1').digest('hex');
+  const digest = createHash('sha256').update('fixture-only-road-20k-v2').digest('hex');
   return Object.freeze({
     digest,
     region: Object.freeze({ id: 'fixture-region', fleetWeight: 1 }),

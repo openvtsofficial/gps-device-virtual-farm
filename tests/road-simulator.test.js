@@ -12,6 +12,7 @@ const { haversineKm } = require('../src/simulator/geo');
 const { DeviceFarm } = require('../src/simulator/device-farm');
 const { FrameDecoder, buildAck, buildLocation } = require('../src/simulator/gt06');
 const { evaluateCoverage } = require('../src/road/route-capacity');
+const { decodeLocation, distanceToRouteMeters } = require('./road-fixture');
 
 function route(id, regionId, { closedLoop = true, span = 0.01,
   latitude = 28, longitude = 77 } = {}) {
@@ -440,6 +441,83 @@ test('road model proposes without advancing until queued and follows route geome
       Number(pointAtDistance(selectedRoute, state.cursorMeters).longitude.toFixed(6))]
   );
   assert.ok(next.gpsPoint.speedKph > 0);
+});
+
+test('ten-second GT06 tracks follow tight turns and keep moving through the loop seam', () => {
+  const selectedRoute = route('block', 'only', { span: 0.00028 });
+  const assignment = allocateRoadFleet({
+    pack: pack('only', 1, [selectedRoute]), imeis: imeis(1), movingCount: 1,
+    minSpacingMeters: 20
+  }).assignments[0];
+  const model = new RoadMovementModel({ route: selectedRoute, assignment: { ...assignment, cursorMeters: 0 } });
+  const decoder = new FrameDecoder();
+  let previous;
+  for (let tick = 0; tick <= 12; tick += 1) {
+    const proposal = model.proposePoint(1_800_000_000_000 + tick * 10_000);
+    const [frame] = decoder.feed(buildLocation(tick, proposal.gpsPoint));
+    const fix = decodeLocation(frame);
+    model.commitQueuedPoint(proposal.nextStateToken);
+    assert.ok(haversineKm(fix, selectedRoute.points[tick % 4]) * 1000 < 0.15);
+    assert.equal(fix.course, [90, 0, 270, 180][tick % 4]);
+    if (previous) {
+      assert.ok(fix.speedKph > 0);
+      assert.ok(Math.abs(haversineKm(previous, fix) * 360 - fix.speedKph) < 0.6);
+      for (let part = 1; part < 10; part += 1) {
+        const plotted = {
+          latitude: previous.latitude + (fix.latitude - previous.latitude) * part / 10,
+          longitude: previous.longitude + (fix.longitude - previous.longitude) * part / 10
+        };
+        assert.ok(distanceToRouteMeters(plotted, selectedRoute) < 3.15);
+      }
+    }
+    previous = fix;
+  }
+  assert.equal(model.checkpoint().completedTours, 3);
+});
+
+test('a stop past a tight bend is not consumed until the vehicle reaches it', () => {
+  const selectedRoute = { ...route('stops', 'only', { closedLoop: false, span: 0.0002 }),
+    stopMeters: [35] };
+  const assignment = {
+    imei: imeis(1)[0], moving: true, regionId: 'only',
+    routeId: selectedRoute.id, routeDigest: selectedRoute.digest,
+    routePackDigest: 'pack-only', cursorMeters: 0, stopSeed: 10
+  };
+  const model = new RoadMovementModel({ route: selectedRoute, assignment });
+  model.commitQueuedPoint(model.proposePoint(1_000_000).nextStateToken);
+  model.commitQueuedPoint(model.proposePoint(1_010_000).nextStateToken);
+  assert.equal(model.checkpoint().cursorMeters, selectedRoute.cumulativeMeters[1]);
+  assert.equal(model.checkpoint().nextStopIndex, 0);
+  model.commitQueuedPoint(model.proposePoint(1_020_000).nextStateToken);
+  assert.equal(model.checkpoint().cursorMeters, 35);
+  assert.equal(model.checkpoint().phase, 'dwelling');
+});
+
+test('a fix just before loop closure preserves motion and first-stop timing on the next lap', () => {
+  const selectedRoute = route('seam', 'only');
+  const assignment = {
+    imei: imeis(1)[0], moving: true, regionId: 'only',
+    routeId: selectedRoute.id, routeDigest: selectedRoute.digest,
+    routePackDigest: 'pack-only', cursorMeters: selectedRoute.lengthMeters - 0.2, stopSeed: 10
+  };
+  for (const stopMeters of [[], [15.1]]) {
+    const model = new RoadMovementModel({ route: { ...selectedRoute, stopMeters }, assignment });
+    model.commitQueuedPoint(model.proposePoint(1_000_000).nextStateToken);
+    const next = model.proposePoint(1_010_000);
+    model.commitQueuedPoint(next.nextStateToken);
+    const saved = model.checkpoint();
+    assert.equal(saved.completedTours, 1);
+    if (stopMeters.length) {
+      assert.equal(saved.cursorMeters, stopMeters[0]);
+      assert.equal(saved.phase, 'dwelling');
+      assert.equal(saved.nextStopIndex, 1);
+      assert.equal(next.gpsPoint.speedKph, 0);
+    } else {
+      assert.ok(saved.cursorMeters > 30);
+      assert.equal(saved.phase, 'moving');
+      assert.ok(next.gpsPoint.speedKph > 0);
+    }
+  }
 });
 
 test('open journey reaches terminal without reverse or wrap; closed tour wraps only when validated', () => {

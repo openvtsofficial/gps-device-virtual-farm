@@ -34,11 +34,15 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
           cache: 'npm'
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Verify simulator, road preparation and GT06 playback
+        if: matrix.os == 'windows-latest'
+        run: npm run verify
 
       - name: Prepare macOS icon
         if: matrix.os == 'macos-latest'
@@ -146,7 +150,6 @@ jobs:
           file release-artifacts/* || true
 
       - name: Create GitHub Release
-        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.get_version.outputs.version }}
@@ -154,9 +157,13 @@ jobs:
           draft: false
           prerelease: false
           generate_release_notes: true
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
           files: release-artifacts/*
           body: |
+            ## Real roads data
+
+            On Windows x64, choose **Real roads data**, set your base coordinates and radius, then select **Save and prepare roads**. Areas up to 10 km use a compact download by default. Start transmission when the saved routes support your fleet. [Road setup and map attribution](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/docs/ROAD-MODE.md)
+
             ## 📦 Installation
 
             Download the installer for your operating system:

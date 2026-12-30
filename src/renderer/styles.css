@@ -238,6 +238,13 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .road-preparation-panel { margin: -3px 0 17px; padding: 13px; border: 1px solid #dbe4f3; border-radius: 10px; background: #f8faff; font-size: 12px; }
 .road-preparation-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 9px; }
 .road-preparation-heading h3 { margin: 3px 0 0; font-size: 14px; line-height: 1.2; letter-spacing: -.015em; }
+.road-region-summary { margin: 6px 0 0; color: #47566b; font-size: 11px; font-variant-numeric: tabular-nums; }
+.road-preparation-panel[data-compact="true"] { margin-bottom: 13px; padding: 10px 12px; }
+.road-preparation-panel[data-compact="true"] :is(.road-preparation-heading, .road-preparation-steps, .road-preparation-detail,
+  .road-target-progress, .road-preparation-metrics, .road-preparation-search, .road-preparation-mix,
+  .road-preparation-eta, .road-preparation-actions) { display: none; }
+.road-preparation-panel[data-compact="true"] .road-region-summary { margin: 0; }
+.road-preparation-panel[data-compact="true"] .road-fleet-readiness { margin-top: 4px; padding: 0; border: 0; background: none; }
 .road-preparation-badge { flex: none; padding: 4px 7px; border-radius: 5px; background: #e9edf3; color: #525d6c; font-size: 11px; font-weight: 700; }
 .road-preparation-panel[data-state="running"] .road-preparation-badge { color: #2358b5; background: #e2ecff; }
 .road-preparation-panel[data-state="ready"] .road-preparation-badge { color: #08774a; background: #dff5e9; }
@@ -286,6 +293,7 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .road-actions { justify-content: flex-start; margin-top: 9px; }
 .road-actions .secondary-button { height: 32px; padding: 0 10px; font-size: 11px; }
 .road-region-label { display: block; margin-top: 14px; color: #505762; font-size: 11px; font-weight: 650; }
+.road-save-hint { margin: 10px 0 0; padding: 9px 11px; border-radius: 7px; background: var(--accent-soft); color: #294c89; font-size: 12px; line-height: 1.45; }
 #roadRegionsInput { width: 100%; min-height: 74px; margin-top: 7px; padding: 9px 11px; border: 1px solid #ccd1d9; border-radius: 8px; resize: vertical; color: var(--ink); font: 11px Consolas, monospace; }
 .road-gate-label { display: flex; align-items: center; gap: 7px; margin-top: 11px; color: #505762; font-size: 11px; font-weight: 650; }
 .composition-track { height: 7px; display: flex; overflow: hidden; border-radius: 99px; background: #e7e9ed; }
@@ -418,6 +426,11 @@ button:disabled { cursor: not-allowed; opacity: .5; }
 .form-grid select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(47,111,237,.1); }
 .form-divider { height: 1px; margin: 19px 0; background: var(--line); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+#settingsForm[data-real-road="true"] .form-grid:has(#movementModeInput) { grid-template-columns: 1fr 1fr 1fr; }
+#settingsForm[data-real-road="true"] .form-divider { margin: 12px 0; }
+#settingsForm[data-real-road="true"] .modal-actions { position: sticky; bottom: -24px; margin: 16px 0 -24px; padding: 14px 0 16px; border-top: 1px solid var(--line); background: #fff; }
+#settingsForm[data-real-road="true"] .save-button { padding: 0 16px; }
+.settings-modal:has(#settingsForm[data-real-road="true"]) { scroll-padding-bottom: 85px; }
 .secondary-button { min-width: 82px; border: 1px solid var(--line); background: #fff; color: var(--muted); }
 .save-button { min-width: 110px; border: 1px solid var(--ink); background: var(--ink); color: #fff; }
 

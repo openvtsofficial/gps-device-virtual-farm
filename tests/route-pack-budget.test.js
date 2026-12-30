@@ -44,6 +44,22 @@ test('a point budget rejects a pack before expanding route geometry', async (t) 
   await assert.rejects(store.loadPack(digest, undefined, { pointBudget: MAX_ACTIVE_ROUTE_POINTS + 1 }), /point budget/);
 });
 
+test('returning to a previous base restores matching verified geometry with no stale or partial selections', async (t) => {
+  const store = await storeForTest(t);
+  const points = [{ latitude: 20, longitude: 77 }, { latitude: 20.01, longitude: 77 }];
+  const first = await store.writePack({ region, routes: [route(points)] });
+  const altered = { ...region, centerLongitude: 77.01 };
+  const second = await store.writePack({ region: altered, routes: [route(points)] });
+  assert.deepEqual(await store.restoreSelection([region], [second]), [first]);
+  assert.equal((await store.listPacks(region.id))[0].digest, first);
+  assert.deepEqual(await store.restoreSelection([{ ...region, radiusKm: 9 }]), []);
+  assert.deepEqual(await store.restoreSelection([{ ...region, fleetWeight: 0.5 }]), []);
+  assert.deepEqual(await store.restoreSelection([region, { ...altered, id: 'another' }]), []);
+  const broken = await store.writePack({ region, routes: [route(points)], sourceRequests: 3 });
+  await fs.writeFile(path.join(store.rootDir, 'regions', region.id, broken, 'ATTRIBUTION.txt'), 'damaged');
+  assert.deepEqual(await store.restoreSelection([region], [broken]), [first]);
+});
+
 test('a newly validated route repairs a corrupt matching geometry blob', async (t) => {
   const store = await storeForTest(t);
   const geometry = route([{ latitude: 20, longitude: 77 },

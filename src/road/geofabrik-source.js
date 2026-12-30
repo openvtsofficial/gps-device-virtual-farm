@@ -260,6 +260,16 @@ async function cachedDownload(destination, url, maxBytes) {
   return null;
 }
 
+async function publishExtract(temporary, destination, metadata) {
+  await fs.rename(temporary, destination);
+  const metadataTemporary = `${destination}.json.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(metadataTemporary, JSON.stringify(metadata), { flag: 'wx' });
+    await fs.rename(metadataTemporary, `${destination}.json`);
+  } finally { await fs.rm(metadataTemporary, { force: true }); }
+  return { ...metadata, path: destination, cached: false };
+}
+
 function extractTooLargeError(sourceUrl, resolvedUrl, maxBytes, advertisedBytes, observedBytes) {
   const size = observedBytes ?? advertisedBytes;
   const verb = observedBytes === null ? 'advertises' : 'has delivered';
@@ -346,14 +356,9 @@ async function downloadGeofabrikExtract(url, destination, { fetchImpl = globalTh
     const metadata = { schemaVersion: 1, sourceUrl, resolvedUrl,
       sha256: sha256.digest('hex'), md5: match[1].toLowerCase(), bytes,
       downloadedAtUtc: new Date().toISOString() };
-    await fs.rename(temporary, destination);
-    const metadataTemporary = `${destination}.json.${randomUUID()}.tmp`;
-    try {
-      await fs.writeFile(metadataTemporary, JSON.stringify(metadata), { flag: 'wx' });
-      await fs.rename(metadataTemporary, `${destination}.json`);
-    } finally { await fs.rm(metadataTemporary, { force: true }); }
+    const published = await publishExtract(temporary, destination, metadata);
     onProgress?.({ phase: 'downloaded', bytes, totalBytes: bytes });
-    return { ...metadata, path: destination, cached: false };
+    return published;
   } finally {
     await reader.cancel().catch(() => {});
     reader.releaseLock();
@@ -363,4 +368,4 @@ async function downloadGeofabrikExtract(url, destination, { fetchImpl = globalTh
 
 module.exports = { INDEX_URL, MAX_INDEX_BYTES, DEFAULT_MAX_EXTRACT_BYTES,
   allowedGeofabrikUrl, regionBounds, geometryContainsBounds, selectGeofabrikExtract,
-  loadGeofabrikIndex, downloadGeofabrikExtract };
+  loadGeofabrikIndex, downloadGeofabrikExtract, cachedDownload, publishExtract, hashFile };

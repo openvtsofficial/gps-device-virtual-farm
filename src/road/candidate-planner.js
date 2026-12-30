@@ -34,15 +34,21 @@ function pointAt(region, northKm, eastKm) {
   };
 }
 
+function zoneOffset(region, zone) {
+  return {
+    northKm: (zone.point.latitude - region.centerLatitude) * 111.32,
+    eastKm: (zone.point.longitude - region.centerLongitude) *
+      111.32 * Math.cos(region.centerLatitude * Math.PI / 180)
+  };
+}
+
 function createPlanningSites(region, seed, round) {
   const zones = createRegionZones(region);
   const innerRadius = Math.min(3, Math.max(0.3, region.radiusKm * 0.08));
   const outerRadius = Math.min(8, Math.max(1, region.radiusKm * 0.2));
   const sites = [];
   for (const zone of zones) {
-    const zoneNorthKm = (zone.point.latitude - region.centerLatitude) * 111.32;
-    const zoneEastKm = (zone.point.longitude - region.centerLongitude) *
-      111.32 * Math.cos(region.centerLatitude * Math.PI / 180);
+    const { northKm: zoneNorthKm, eastKm: zoneEastKm } = zoneOffset(region, zone);
     // A later planning round moves the sampling sites within each zone. The
     // first round stays byte-for-byte compatible with previously saved jobs.
     // This creates new geographic requests without relying on a second road
@@ -114,8 +120,53 @@ function chooseMidway(sites, start, target, family, seed, targetRank) {
   return best;
 }
 
+function proposal(regionId, family, closedLoop, locations, zoneIds, score) {
+  const profile = PROFILES[family];
+  const costingOptions = { use_highways: profile.use_highways, use_distance: profile.use_distance };
+  const digest = hash(JSON.stringify({ region: regionId, family,
+    costing: 'auto', costingOptions, locations }));
+  return { digest, regionId, family, profile: profile.name, costingOptions,
+    closedLoop, locations, zoneIds, score };
+}
+
+// A first run needs a few drivable return trips in different nearby zones.
+// Generate just those proposals in linear time. Only a router can supply the
+// path between these waypoints, including the leg back to the starting road.
+function generateFleetTours(regions, seed, round, limit) {
+  const families = ['local', 'urban', 'depot', 'local', 'suburban'];
+  const plans = regions.map((region) => ({
+    region,
+    zones: createRegionZones(region).sort((a, b) =>
+      Math.hypot(a.row, a.column) - Math.hypot(b.row, b.column))
+  }));
+  return Array.from({ length: limit }, (_, index) => {
+    const { region, zones } = plans[index % plans.length];
+    const ordinal = Math.floor(index / plans.length);
+    const zone = zones[ordinal % zones.length];
+    const key = `${seed}:${zone.id}:${ordinal}`;
+    const family = families[ordinal % families.length];
+    const radius = region.radiusKm;
+    // Vary the origin on later passes, even where the zone center lies off-road.
+    const jitter = round === 0 && ordinal < zones.length ? 0 : Math.min(1.5, radius * 0.09);
+    const phase = hashFraction(`${key}:origin`) * 2 * Math.PI;
+    const offset = zoneOffset(region, zone);
+    const north = offset.northKm + jitter * Math.sin(phase);
+    const east = offset.eastKm + jitter * Math.cos(phase);
+    const start = pointAt(region, north, east);
+    const distance = Math.min(family === 'local' ? 3 : 6, radius * 0.4) *
+      (0.65 + 0.35 * hashFraction(`${key}:distance`));
+    // Aim back toward the center from outlying zones to stay within the map.
+    const heading = zone.row || zone.column ? Math.atan2(-north, -east) : phase;
+    const bend = 0.4 + 0.7 * hashFraction(`${key}:bend`);
+    const via = (angle) => pointAt(region, north + distance * Math.sin(angle),
+      east + distance * Math.cos(angle));
+    return proposal(region.id, family, true,
+      [start, via(heading + bend), via(heading - bend), start], [zone.id], -ordinal);
+  });
+}
+
 function generateCandidates(regions, { seed = 'road-v3', existingRoutes = [], limit = 200,
-  round = 0 } = {}) {
+  round = 0, fleetTours = false } = {}) {
   const normalized = validateRegions(regions);
   if (typeof seed !== 'string' || seed.length > 128 || !Number.isInteger(limit) || limit < 0 ||
       limit > 5000 || !Number.isInteger(round) || round < 0 || round > 65_535) {
@@ -123,6 +174,7 @@ function generateCandidates(regions, { seed = 'road-v3', existingRoutes = [], li
   }
   if (limit === 0) return [];
   const planningSeed = round === 0 ? seed : `${seed}:planning-round:${round}`;
+  if (fleetTours) return generateFleetTours(normalized, planningSeed, round, limit);
   const acceptedByFamily = new Map();
   for (const route of existingRoutes) {
     if (route?.regionId && route?.family) {
@@ -156,7 +208,6 @@ function generateCandidates(regions, { seed = 'road-v3', existingRoutes = [], li
     for (const family of FAMILIES) {
       const [minimum, maximum] = distanceRange(family, region.radiusKm);
       const wantedDistance = (minimum + maximum) / 2;
-      const profile = PROFILES[family];
       for (const start of sites) {
         const targets = sites.filter((site) => site.id !== start.id &&
           kilometerDistance(start, site) >= minimum && kilometerDistance(start, site) <= maximum)
@@ -175,18 +226,14 @@ function generateCandidates(regions, { seed = 'road-v3', existingRoutes = [], li
           const locations = closedLoop
             ? [start.point, target.point, midway.point, start.point]
             : directJourney ? [start.point, target.point] : [start.point, midway.point, target.point];
-          const costingOptions = { use_highways: profile.use_highways, use_distance: profile.use_distance };
-          const digest = hash(JSON.stringify({ region: region.id, family,
-            costing: 'auto', costingOptions, locations }));
           const zoneIds = [...new Set(directJourney
             ? [start.zoneId, target.zoneId] : [start.zoneId, target.zoneId, midway.zoneId])];
           const zoneDeficit = zoneIds.reduce((sum, id) => sum + 1 / (1 + zoneCounts.get(id)), 0);
           const familyDeficit = 1 / (1 + (acceptedByFamily.get(`${region.id}:${family}`) || 0));
           const cityPreference = ['local', 'urban', 'depot'].includes(family)
             ? 1.5 * (1 - start.centerDistanceKm / region.radiusKm) : 0;
-          generated.push({ digest, regionId: region.id, family, profile: profile.name,
-            costingOptions, closedLoop, locations, zoneIds,
-            score: zoneDeficit * 3 + familyDeficit * 3 + cityPreference - targetRank * 0.02 });
+          generated.push(proposal(region.id, family, closedLoop, locations, zoneIds,
+            zoneDeficit * 3 + familyDeficit * 3 + cityPreference - targetRank * 0.02));
         }
       }
     }

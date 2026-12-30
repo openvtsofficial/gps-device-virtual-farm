@@ -4,20 +4,22 @@ const api = window.deviceFarm;
 const MAX_TERMINAL_LINES = 500;
 
 const elements = Object.fromEntries([
-  'settingsButton', 'editTargetButton', 'settingsModal', 'settingsForm',
+  'settingsButton', 'editTargetButton', 'settingsModal', 'settingsForm', 'saveSettingsButton', 'roadSaveHint',
+  'roadRegionalOption', 'roadRegionalInput',
   'closeSettingsButton', 'cancelSettingsButton', 'hostInput', 'portInput',
   'latitudeInput', 'longitudeInput', 'connectionRateInput', 'logDetailInput',
   'movementModeInput', 'scenarioSeedInput', 'roadRadiusInput', 'roadRegionsInput', 'roadDiversityGateInput',
   'roadControls', 'roadMaintenanceDetails', 'roadInlineStatus', 'roadInlineStatusText',
   'roadReadiness', 'roadCoverage', 'routePackSelect', 'roadSetupHelp',
   'prepareRoadButton', 'cancelPreparationButton', 'useSavedRoutesButton', 'roadSourceNote',
-  'roadPreparationPanel', 'roadPreparationBadge', 'roadMapStep', 'roadGraphStep',
+  'roadPreparationPanel', 'roadPreparationBadge', 'roadRegionSummary', 'roadMapStep', 'roadGraphStep',
+  'roadTargetProgress', 'roadTargetLabel',
   'roadRoutesStep', 'preparationProgress', 'roadStageProgress', 'roadStageProgressLabel',
   'roadStageProgressValue', 'roadStageTrack', 'roadStageBar', 'roadRouteCount',
   'roadRouteTrack', 'roadRouteBar', 'roadRoutePercent', 'roadFleetReadiness', 'roadAttemptCount',
   'roadAcceptedCount', 'roadSkippedCount', 'roadPreparationSearch',
   'roadPreparationMix', 'roadPreparationEta',
-  'roadPreparationAdvice', 'roadPreparationSavedNote',
+  'roadPreparationAdvice', 'roadPreparationSavedNote', 'roadPreparationActions',
   'deviceCount', 'movingCount', 'parkedCount', 'targetValue', 'startButton',
   'roadStartHelp', 'roadStartHelpText', 'openRoadSetupButton',
   'stopButton', 'exportButton', 'runtimeStatus', 'runtimeStatusText',
@@ -38,6 +40,7 @@ let busy = false;
 let terminalLines = 0;
 let toastTimer = null;
 let preparingRoads = false;
+let preparingForFleet = false;
 let roadPreparationEnabled = false;
 let localRouterReady = false;
 let roadPackInventory = null;
@@ -50,9 +53,11 @@ let preparationStopRequested = false;
 let useSavedRoutesAfterPause = false;
 let roadRetryTimer = null;
 let roadDownloadMeter = null;
-let roadPreparation = { state: 'idle', status: null, stage: null, phase: null,
+let roadRadiusEdited = false;
+const emptyRoadPreparation = { state: 'idle', status: null, stage: null, phase: null,
   routeCount: 0, targetRouteCount: 2000, attempts: 0, accepted: 0, rejected: 0,
   estimatedRemainingMs: null, composition: null };
+let roadPreparation = { ...emptyRoadPreparation };
 
 function calculateComposition() {
   const total = clampInteger(elements.deviceCount.value, 1, 50_000, 100);
@@ -62,8 +67,26 @@ function calculateComposition() {
   elements.onlineTotal.textContent = `/ ${formatInteger(total)}`;
 }
 
-function applySettings(value) {
-  settings = value;
+function updateRoadForm() {
+  const realRoad = elements.movementModeInput.value === 'real-road';
+  elements.settingsForm.dataset.realRoad = String(realRoad);
+  elements.saveSettingsButton.textContent = realRoad ? 'Save and prepare roads' : 'Save settings';
+  elements.roadSaveHint.hidden = !realRoad;
+  const multiple = Boolean(elements.roadRegionsInput.value.trim());
+  const compact = Number(elements.roadRadiusInput.value) <= 10;
+  elements.roadRegionalOption.hidden = !realRoad || (!multiple && !compact);
+  if (elements.roadRegionalOption.hidden) elements.roadRegionalInput.checked = false;
+  if (!realRoad) return;
+  const area = multiple ? 'The regions below override the base coordinates.' : 'The base coordinates center the map.';
+  const source = elements.roadRegionalInput.checked
+    ? 'This build uses a full Geofabrik regional map.'
+    : !multiple && !compact
+      ? 'Geofabrik regional maps can take several GB. Choose 10 km or less for a smaller download.'
+      : 'Up to 10 km, the app sends approximate map bounds to Overpass for nearby roads. Larger regions use Geofabrik maps, which can take several GB.';
+  elements.roadSaveHint.textContent = `${area} Saving reuses verified routes or downloads missing OpenStreetMap data. ${source}`;
+}
+
+function fillSettingsForm(value) {
   elements.hostInput.value = value.host;
   elements.portInput.value = value.port;
   elements.latitudeInput.value = value.baseLatitude;
@@ -72,18 +95,29 @@ function applySettings(value) {
   elements.logDetailInput.value = value.logDetail;
   elements.movementModeInput.value = value.movementMode || 'synthetic';
   elements.scenarioSeedInput.value = value.scenarioSeed || 'default';
-  elements.roadRadiusInput.value = value.road?.radiusKm || 50;
+  elements.roadRadiusInput.value = value.road?.radiusKm ?? 5;
+  roadRadiusEdited = false;
   elements.roadDiversityGateInput.checked = value.road?.requireEnterpriseDiversityGate !== false;
   elements.roadRegionsInput.value = value.road?.regionMode === 'multi'
     ? JSON.stringify(value.road.regions, null, 2) : '';
+  elements.roadRegionalInput.checked = false;
+  updateRoadForm();
+}
+
+function applySettings(value) {
+  settings = value;
+  fillSettingsForm(value);
   elements.deviceCount.value = value.deviceCount;
   elements.targetValue.textContent = `${value.host}:${value.port}`;
   calculateComposition();
   elements.roadMaintenanceDetails.hidden = true;
   elements.roadInlineStatus.hidden = value.movementMode !== 'real-road';
-  roadCoverageResult = null;
-  roadCoverageError = null;
-  roadSelectionValid = false;
+  elements.roadRegionSummary.textContent = value.road?.regionMode === 'multi'
+    ? `${value.road.regions.length} saved regions`
+    : `${value.baseLatitude}, ${value.baseLongitude} · ${elements.roadRadiusInput.value} km radius`;
+  resetRoadCoverage();
+  if (!preparingRoads) roadPreparation = { ...emptyRoadPreparation };
+  roadPackInventory = null;
   localRouterReady = false;
   setControls();
 }
@@ -116,14 +150,15 @@ function readSettingsForm() {
 }
 
 function showSettings() {
-  if (running || busy) return;
+  if (!settings || running || busy || preparingRoads) return;
   elements.settingsModal.hidden = false;
-  if (settings?.movementMode === 'real-road' && !preparingRoads) refreshRoadCoverage();
   requestAnimationFrame(() => elements.hostInput.focus());
 }
 
 function hideSettings() {
+  if (busy) return;
   elements.settingsModal.hidden = true;
+  if (settings) fillSettingsForm(settings);
 }
 
 function showRoadMaintenance() {
@@ -160,7 +195,7 @@ function preparationLabel(value, stage) {
   }
   if (!preparingRoads) {
     if (value.state === 'ready') return 'The optional route-library goal is complete.';
-    if (value.state === 'usable') return 'An early-use route library was saved. Check current fleet readiness below; you can add routes later.';
+    if (value.state === 'usable') return 'Verified routes are saved on this computer.';
     if (value.state === 'canceled') return 'Build paused. Verified routes are saved locally.';
     if (value.state === 'interrupted') return 'The previous build was interrupted. Continue from saved routes.';
     if (value.state === 'failed') return preparationReason(value) || 'The route build stopped after an error.';
@@ -181,7 +216,7 @@ function preparationLabel(value, stage) {
   if (value.phase === 'accepted') return 'Verified a distinct route on the local road graph.';
   if (value.phase === 'saved') return 'Saved newly verified routes to the local library.';
   if (value.phase === 'cache') return 'Checking saved routes before continuing.';
-  if (value.phase === 'request') return 'Testing city, suburban and intercity road combinations.';
+  if (value.phase === 'request') return 'Verifying a driving route against local road data.';
   if (value.phase === 'blocked') return preparationReason(value) || 'Waiting for the road engine to recover.';
   if (stage === 'map') return value.message || 'Finding and downloading the regional OpenStreetMap extract.';
   if (stage === 'graph') return value.message || 'Building a local routing graph for the saved region.';
@@ -240,13 +275,16 @@ function renderRoadPreparation() {
   const stage = preparationStage(value);
   const routeCount = Math.max(0, Number(value.routeCount) || 0);
   const savedRouteCount = Math.max(0, Number(value.savedRouteCount ?? (preparingRoads ? 0 : routeCount)) || 0);
-  const target = Math.max(1, Number(value.targetRouteCount) || 2000);
+  const fleetCheck = preparingForFleet && value.minimumUsableRouteCount > 0;
+  const target = fleetCheck ? value.minimumUsableRouteCount : Math.max(1, Number(value.targetRouteCount) || 2000);
   const percent = Math.min(100, Math.floor(routeCount / target * 100));
   const selectedPacks = settings.road?.selectedRoutePackDigests || [];
   const fleetReady = !preparingRoads && selectedPacks.length > 0 && roadStartBlocker() === null;
   const fleetChecked = !preparingRoads && selectedPacks.length > 0 &&
     roadCoverageResult && roadSelectionValid;
-  elements.roadPreparationPanel.dataset.state = state;
+  elements.roadPreparationPanel.dataset.state = fleetReady ? 'ready' : state;
+  elements.roadPreparationPanel.dataset.compact = String(fleetReady && !value.selectionError &&
+    !['failed', 'blocked', 'interrupted', 'canceled'].includes(state));
   elements.roadPreparationBadge.textContent = fleetReady ? 'Ready to transmit' : preparingRoads
     ? preparationStopRequested ? 'Saving'
       : retrySecondsRemaining(value) > 0 ? 'Retrying'
@@ -257,37 +295,39 @@ function renderRoadPreparation() {
   const stageOrder = ['map', 'graph', 'routes'];
   for (const [index, element] of [elements.roadMapStep, elements.roadGraphStep, elements.roadRoutesStep].entries()) {
     const currentIndex = stageOrder.indexOf(stage);
-    element.dataset.state = state === 'ready' ? 'done' : currentIndex < 0 ? '' : index < currentIndex
+    element.dataset.state = fleetReady || state === 'ready' ? 'done' : currentIndex < 0 ? '' : index < currentIndex
       ? 'done' : index === currentIndex && preparingRoads ? 'active' : '';
   }
   const detail = preparationLabel(value, stage);
   if (elements.preparationProgress.textContent !== detail) elements.preparationProgress.textContent = detail;
-  elements.roadRouteCount.textContent = `${formatInteger(routeCount)} / ${formatInteger(target)}`;
+  elements.roadTargetProgress.hidden = preparingForFleet && !fleetCheck;
+  elements.roadTargetLabel.textContent = fleetCheck ? 'First fleet check' : 'Optional library goal';
+  elements.roadRouteCount.textContent = fleetCheck && routeCount > target
+    ? `${formatInteger(routeCount)} verified` : `${formatInteger(routeCount)} / ${formatInteger(target)}`;
   elements.roadRouteBar.style.width = `${percent}%`;
   elements.roadRouteTrack.setAttribute('aria-valuemax', String(target));
   elements.roadRouteTrack.setAttribute('aria-valuenow', String(Math.min(routeCount, target)));
-  elements.roadRoutePercent.textContent = `${percent}% of optional goal · transmission can start sooner when saved routes support this fleet`;
+  elements.roadRoutePercent.textContent = fleetCheck
+    ? routeCount >= target ? 'Checking coverage and adding routes as needed.' : `${percent}% toward the first fleet check`
+    : `${percent}% of optional goal · transmission can start sooner when saved routes support this fleet`;
   const coverage = roadCoverageResult;
   if (preparingRoads) {
-    elements.roadFleetReadiness.textContent = savedRouteCount > 0
-      ? `${formatInteger(savedRouteCount)} routes saved locally. Pause to check whether they support the current fleet.`
-      : 'Saving the first verified routes. Fleet capacity will be checked when you pause.';
+    const saved = savedRouteCount > 0 ? `${formatInteger(savedRouteCount)} routes saved locally. ` : '';
+    elements.roadFleetReadiness.textContent = saved + (preparingForFleet
+      ? 'Preparation stops automatically once verified routes support this fleet.'
+      : 'Pause to check whether saved routes support this fleet.');
   } else if (fleetReady && coverage) {
-    elements.roadFleetReadiness.textContent = `Ready for this fleet: ${formatInteger(coverage.requestedMoving || 0)} moving and ${formatInteger(coverage.requestedParked || 0)} parked vehicles. The 2,000-route goal is optional.`;
+    elements.roadFleetReadiness.textContent = `Ready for this fleet: ${formatInteger(coverage.requestedMoving || 0)} moving and ${formatInteger(coverage.requestedParked || 0)} parked vehicles. ${formatInteger(coverage.distinctRouteCount || 0)} distinct routes available locally.`;
   } else if (selectedPacks.length > 0 && coverage && roadSelectionValid) {
-    const capacityShort = coverage.usableMovingCapacityEstimate < coverage.requestedMoving ||
-      coverage.parkedPositionCapacity < coverage.requestedParked ||
-      coverage.regions?.some((region) => region.capacity < region.requestedMoving ||
-        region.parkedPositionCapacity < region.requestedParked);
     elements.roadFleetReadiness.textContent = `Selected routes support ${formatInteger(coverage.usableMovingCapacityEstimate || 0)} / ${formatInteger(coverage.requestedMoving || 0)} moving and ${formatInteger(coverage.parkedPositionCapacity || 0)} / ${formatInteger(coverage.requestedParked || 0)} parked vehicles. ` +
-      (capacityShort ? 'Add routes or lower the device count to start.'
+      (!hasRoadCapacity(coverage) ? 'Add routes or lower the device count to start.'
         : `Route diversity still needs work: ${coverage.deficits?.[0] || 'add more distinct routes'}.`);
   } else if (routeCount > 0) {
-    elements.roadFleetReadiness.textContent = selectedPacks.length > 0
+    elements.roadFleetReadiness.textContent = !coverage
       ? 'Checking selected routes against this fleet…'
-      : 'Verified routes are saved. Select the latest pack in road settings to check this fleet, or add more routes later.';
+      : 'Prepare routes to verify the saved library for this area and fleet.';
   } else {
-    elements.roadFleetReadiness.textContent = 'You can start before 2,000 routes once saved packs support the configured fleet.';
+    elements.roadFleetReadiness.textContent = 'Transmission becomes available once verified routes support every vehicle.';
   }
   elements.roadFleetReadiness.dataset.state = fleetReady ? 'ready' : 'pending';
   elements.roadAttemptCount.textContent = formatInteger(value.attempts || 0) +
@@ -322,13 +362,13 @@ function renderRoadPreparation() {
   elements.roadPreparationSearch.textContent = searchDetails.join(' · ');
 
   const composition = value.composition;
-  const intercityRequired = (settings.road?.regions || []).some((region) => region.radiusKm >= 50) ||
-    (settings.road?.regionMode !== 'multi' && settings.road?.radiusKm >= 50);
-  elements.roadPreparationMix.hidden = !composition || target < 100;
+  const largestRadius = settings.road.regionMode === 'multi'
+    ? Math.max(...settings.road.regions.map((region) => region.radiusKm)) : settings.road.radiusKm;
+  elements.roadPreparationMix.hidden = preparingForFleet || !composition || target < 100;
   if (composition && target >= 100) {
     elements.roadPreparationMix.textContent = `Optional library mix · City ${formatInteger(composition.cityRoutes || 0)}/${formatInteger(Math.ceil(target * .4))}` +
-      ` · Suburban/regional ${formatInteger(composition.regionalRoutes || 0)}/${formatInteger(Math.ceil(target * .15))}` +
-      (intercityRequired ? ` · Intercity ${formatInteger(composition.intercityRoutes || 0)}/${formatInteger(Math.ceil(target * .05))}` : '');
+      (largestRadius > 10 ? ` · Suburban/regional ${formatInteger(composition.regionalRoutes || 0)}/${formatInteger(Math.ceil(target * .15))}` : '') +
+      (largestRadius >= 50 ? ` · Intercity ${formatInteger(composition.intercityRoutes || 0)}/${formatInteger(Math.ceil(target * .05))}` : '');
   }
 
   const bytes = Number(value.bytes);
@@ -340,7 +380,8 @@ function renderRoadPreparation() {
     elements.roadStageProgress.dataset.indeterminate = String(!hasDownloadProgress);
     elements.roadStageProgressLabel.textContent = stage === 'map' ? 'Current map download' : 'Road graph build';
     elements.roadStageProgressValue.textContent = hasDownloadProgress
-      ? `${formatBytes(bytes)} / ${formatBytes(totalBytes)}` : 'Working…';
+      ? `${formatBytes(bytes)} / ${formatBytes(totalBytes)}`
+      : stage === 'map' && bytes > 0 ? `${formatBytes(bytes)} received` : 'Working…';
     elements.roadStageBar.style.width = hasDownloadProgress
       ? `${Math.min(100, Math.round(bytes / totalBytes * 100))}%` : '';
     if (hasDownloadProgress) {
@@ -359,6 +400,8 @@ function renderRoadPreparation() {
     elements.roadPreparationEta.textContent = `Automatic retry in ${retrySecondsRemaining(value)} seconds` +
       (Number.isInteger(value.retryAttempt) && Number.isInteger(value.maxRetryAttempts)
         ? ` · attempt ${value.retryAttempt} of ${value.maxRetryAttempts}` : '') + '.';
+  } else if (preparingForFleet && stage === 'routes') {
+    elements.roadPreparationEta.textContent = 'The number of routes needed depends on road coverage and available parking positions.';
   } else if (preparingRoads && routeCount >= target) {
     elements.roadPreparationEta.textContent = 'Optional route count met. Time to complete its road mix cannot be estimated yet.';
   } else if (preparingRoads && stage === 'routes' && Number.isFinite(estimate) && estimate > 0) {
@@ -371,6 +414,8 @@ function renderRoadPreparation() {
       value.estimatedDownloadRemainingMs > 0 && roadDownloadMeter &&
       Date.now() - roadDownloadMeter.lastProgressAt < 15_000) {
     elements.roadPreparationEta.textContent = `Current map file: about ${formatApproximateTime(value.estimatedDownloadRemainingMs)} remaining. Road graph and route verification follow.`;
+  } else if (preparingForFleet) {
+    elements.roadPreparationEta.textContent = 'After preparation, transmission uses the saved routes offline.';
   } else if (preparingRoads) {
     elements.roadPreparationEta.textContent = 'Route estimate will appear after map and graph preparation.';
   } else {
@@ -382,7 +427,7 @@ function renderRoadPreparation() {
 
   let advice = '';
   if (!preparingRoads && value.selectionError) {
-    advice = `Routes were saved, but the new pack could not be selected: ${value.selectionError}. Open road settings and choose the latest pack.`;
+    advice = `Could not select saved routes. ${value.selectionError}. Retry preparation or check your road settings.`;
   } else if (!preparingRoads && value.status === 'candidates-exhausted') {
     advice = `${value.statusDetail || 'All available combinations for this road graph were checked.'} ${fleetReady ? 'Current saved routes remain ready for transmission. ' : ''}Change the base point or radius in Settings to search a different road area.`;
   } else if (!preparingRoads && value.status === 'search-stalled') {
@@ -394,7 +439,7 @@ function renderRoadPreparation() {
   } else if (!preparingRoads && ['failed', 'blocked', 'interrupted'].includes(state)) {
     advice = preparationReason(value) || 'Check the connection and available disk space, then retry. Routes already saved remain available.';
   } else if (!preparingRoads && routeCount >= target && state !== 'ready') {
-    advice = 'The optional route count is met; its city and longer-route mix still needs work. Check fleet readiness above to transmit now.';
+    advice = 'The optional route count is met. Some route types still need more coverage. Check fleet readiness above.';
   }
   elements.roadPreparationAdvice.hidden = !advice;
   elements.roadPreparationAdvice.textContent = advice;
@@ -406,7 +451,7 @@ function renderRoadPreparation() {
 function mergeRoadPreparation(progress, { restore = false } = {}) {
   if (!progress || typeof progress !== 'object') return;
   const previousStage = preparationStage(roadPreparation);
-  const next = { ...roadPreparation };
+  const next = { ...(restore ? emptyRoadPreparation : roadPreparation) };
   for (const [key, value] of Object.entries(progress)) {
     if (value !== undefined) next[key] = value;
   }
@@ -459,35 +504,42 @@ function preparationResultState(status) {
   return status ? 'blocked' : 'incomplete';
 }
 
+function needsRoadRegionChange() {
+  return roadPreparation.resumeAvailable === false &&
+    ['candidates-exhausted', 'search-stalled', 'route-limit', 'geometry-limit'].includes(roadPreparation.status);
+}
+
 function setControls() {
   const locked = running || busy || preparingRoads;
   const roadBlocker = roadStartBlocker();
   const fleetReady = settings?.movementMode === 'real-road' && roadBlocker === null;
-  const preparationStatus = roadPreparation.status;
-  const needsRegionChange = roadPreparation.resumeAvailable === false &&
-    ['candidates-exhausted', 'search-stalled', 'route-limit', 'geometry-limit'].includes(preparationStatus);
+  const needsRegionChange = needsRoadRegionChange();
   elements.deviceCount.disabled = locked;
-  elements.settingsButton.disabled = running || busy;
+  elements.settingsButton.disabled = locked;
   elements.editTargetButton.disabled = locked;
   elements.startButton.disabled = locked || Boolean(roadBlocker);
   elements.startButton.title = roadBlocker || '';
   elements.exportButton.disabled = busy;
   elements.stopButton.disabled = !running || busy;
   elements.routePackSelect.disabled = locked;
-  elements.prepareRoadButton.disabled = locked || (!roadPreparationEnabled && !needsRegionChange);
+  elements.prepareRoadButton.disabled = locked || (!roadCoverageError && !roadPreparationEnabled && !needsRegionChange);
   elements.prepareRoadButton.hidden = preparingRoads;
+  elements.roadPreparationActions.hidden = !preparingRoads;
   elements.cancelPreparationButton.hidden = !preparingRoads;
   elements.cancelPreparationButton.disabled = preparationStopRequested;
   elements.useSavedRoutesButton.hidden = !preparingRoads ||
     Math.max(0, Number(roadPreparation.savedRouteCount) || 0) === 0;
   elements.useSavedRoutesButton.disabled = preparationStopRequested;
-  elements.settingsForm.querySelector('[type="submit"]').disabled = preparingRoads;
-  elements.roadStartHelp.hidden = !roadBlocker || settings?.movementMode !== 'real-road';
+  elements.saveSettingsButton.disabled = locked;
+  elements.cancelSettingsButton.disabled = busy;
+  elements.closeSettingsButton.disabled = busy;
+  elements.roadStartHelp.hidden = !roadBlocker || preparingRoads || settings?.movementMode !== 'real-road';
   elements.roadStartHelpText.textContent = roadBlocker || '';
   elements.openRoadSetupButton.disabled = locked;
   elements.roadSetupHelp.textContent = roadSetupInstructions();
   let preparationAction = 'Build local routes';
-  if (needsRegionChange) preparationAction = 'Adjust road region';
+  if (roadCoverageError) preparationAction = 'Retry road check';
+  else if (needsRegionChange) preparationAction = 'Adjust road region';
   else if (fleetReady && (roadPreparation.routeCount || 0) < (roadPreparation.targetRouteCount || 2000)) {
     preparationAction = 'Add more routes (optional)';
   } else if (['blocked', 'failed'].includes(roadPreparation.state)) preparationAction = 'Retry route build';
@@ -504,6 +556,11 @@ function setControls() {
       : roadCoverageError ? 'blocked'
         : !roadCoverageResult ? 'checking' : roadBlocker ? 'blocked' : 'ready';
     elements.roadInlineStatus.className = `road-inline-status ${status}`;
+    if (!running && !busy) {
+      setStatus(preparingRoads ? 'starting' : 'idle', {
+        preparing: 'Preparing roads', checking: 'Checking roads', blocked: 'Road setup needed', ready: 'Ready'
+      }[status]);
+    }
     elements.roadInlineStatusText.textContent = {
       preparing: preparationStopRequested ? 'Saving routes before pause…' : 'Preparing local road routes…',
       checking: 'Checking local roads…',
@@ -514,23 +571,29 @@ function setControls() {
   renderRoadPreparation();
 }
 
+function hasRoadCapacity(coverage) {
+  return coverage.usableMovingCapacityEstimate >= coverage.requestedMoving &&
+    coverage.parkedPositionCapacity >= coverage.requestedParked &&
+    coverage.regions?.every((region) => region.capacity >= region.requestedMoving &&
+      region.parkedPositionCapacity >= region.requestedParked);
+}
+
 function roadStartBlocker() {
   if (settings?.movementMode !== 'real-road') return null;
   const selected = settings.road?.selectedRoutePackDigests || [];
-  if (selected.length === 0) return 'Select saved route packs for this fleet, or prepare routes from your chosen region.';
   if (roadCoverageError) return `Route library check failed: ${roadCoverageError}`;
-  if (!roadCoverageResult) return 'Checking selected road routes before starting…';
-  if (!roadSelectionValid) return 'Prepare verified road routes for every configured region.';
+  if (!roadCoverageResult) return 'Checking saved road routes before starting…';
+  if (!selected.length || !roadSelectionValid) {
+    if (!roadPreparationEnabled) return elements.roadSourceNote.textContent || 'The local road engine is unavailable.';
+    return 'Prepare verified road routes for the saved area before starting.';
+  }
   const coverage = roadCoverageResult;
   const requiredRegions = settings.road?.regions?.length || 1;
-  if (selected.length !== requiredRegions || coverage.regions?.some((region) => region.routeCount === 0)) {
+  if (selected.length !== requiredRegions || coverage.regions?.length !== requiredRegions ||
+      !coverage.regions.every((region) => region.routeCount > 0)) {
     return 'Prepare verified road routes for every configured region.';
   }
-  const hardCapacityDeficit = coverage.usableMovingCapacityEstimate < coverage.requestedMoving ||
-    coverage.parkedPositionCapacity < coverage.requestedParked ||
-    coverage.regions?.some((region) => region.capacity < region.requestedMoving ||
-      region.parkedPositionCapacity < region.requestedParked);
-  if (hardCapacityDeficit) {
+  if (!hasRoadCapacity(coverage)) {
     return `Saved routes support ${formatInteger(coverage.usableMovingCapacityEstimate || 0)} / ${formatInteger(coverage.requestedMoving || 0)} moving and ${formatInteger(coverage.parkedPositionCapacity || 0)} / ${formatInteger(coverage.requestedParked || 0)} parked vehicles. Add routes or lower the device count.`;
   }
   if (settings.road?.requireEnterpriseDiversityGate && !coverage.ready) {
@@ -554,12 +617,19 @@ function roadSetupInstructions() {
   return 'The bundled road engine is unavailable. Reinstall the Windows desktop app.';
 }
 
-async function refreshRoadCoverage() {
-  if (!api || !settings) return;
-  const request = ++roadCoverageRequest;
+function resetRoadCoverage() {
+  clearTimeout(roadCoverageTimer);
+  roadCoverageRequest += 1;
   roadCoverageResult = null;
   roadCoverageError = null;
   roadSelectionValid = false;
+  roadPreparationEnabled = false;
+}
+
+async function refreshRoadCoverage() {
+  if (!api || settings?.movementMode !== 'real-road') return;
+  resetRoadCoverage();
+  const request = roadCoverageRequest;
   setControls();
   try {
     const result = await api.getRoadCoverage({ deviceCount: Number(elements.deviceCount.value) });
@@ -602,10 +672,7 @@ async function refreshRoadCoverage() {
       } else {
         const routeCount = catalogRouteCount(roadPackInventory,
           settings.road?.selectedRoutePackDigests);
-        roadPreparation = { state: routeCount ? 'incomplete' : 'idle', status: null,
-          stage: null, phase: null, routeCount, targetRouteCount: 2000,
-          attempts: 0, accepted: 0, rejected: 0, estimatedRemainingMs: null,
-          composition: null, bytes: null, totalBytes: null };
+        roadPreparation = { ...emptyRoadPreparation, state: routeCount ? 'incomplete' : 'idle', routeCount };
       }
     }
     setControls();
@@ -619,13 +686,6 @@ async function refreshRoadCoverage() {
     elements.roadCoverage.textContent = roadCoverageError;
     elements.roadSourceNote.textContent = '';
     setControls();
-  }
-}
-
-function scheduleRoadCoverageRefresh() {
-  clearTimeout(roadCoverageTimer);
-  if (settings?.movementMode === 'real-road') {
-    roadCoverageTimer = setTimeout(refreshRoadCoverage, 350);
   }
 }
 
@@ -652,41 +712,29 @@ async function selectRoadPacks() {
   }
 }
 
-async function prepareRoadRoutes() {
-  if (!api || running || busy || preparingRoads) return;
-  try {
-    const form = readSettingsForm();
-    const savedRegions = settings.road?.regionMode === 'multi' ? settings.road.regions : [];
-    if (form.movementMode !== settings.movementMode ||
-        form.baseLatitude !== settings.baseLatitude ||
-        form.baseLongitude !== settings.baseLongitude ||
-        form.road.radiusKm !== settings.road?.radiusKm ||
-        form.road.regionMode !== settings.road?.regionMode ||
-        JSON.stringify(form.road.regions) !== JSON.stringify(savedRegions)) {
-      throw new Error('Save location and road settings before preparing routes.');
-    }
-  } catch (error) {
-    showToast(error.message || 'Save road settings before preparing routes.', true);
-    return;
-  }
+async function prepareRoadRoutes({ preferRegional = false } = {}) {
+  if (!api || settings?.movementMode !== 'real-road' || running || busy || preparingRoads) return;
   const requestedDeviceCount = clampInteger(elements.deviceCount.value, 1, 50_000, 100);
-  const stopAtUsableRouteCount = roadStartBlocker() !== null ||
-    requestedDeviceCount !== settings.deviceCount;
+  preparingForFleet = roadStartBlocker() !== null;
   preparingRoads = true;
   preparationStopRequested = false;
   useSavedRoutesAfterPause = false;
   roadDownloadMeter = null;
-  roadPreparation = { ...roadPreparation, state: 'running', status: null,
+  roadPreparation = { ...emptyRoadPreparation, state: 'running',
+    routeCount: roadPreparation.routeCount, savedRouteCount: roadPreparation.savedRouteCount,
     stage: 'map', phase: 'map-index', message: 'Finding map data for your saved region…',
-    attempts: 0, accepted: 0, rejected: 0, estimatedRemainingMs: null,
-    bytes: null, totalBytes: null, selectionError: null, reason: null };
+    bytes: null, totalBytes: null };
   setControls();
   try {
     if (requestedDeviceCount !== settings.deviceCount) {
       settings = await api.saveSettings({ deviceCount: requestedDeviceCount });
+      if (preparationStopRequested) {
+        mergeRoadPreparation({ state: 'canceled', status: 'canceled' });
+        return;
+      }
     }
     const result = await api.prepareRoadRoutes({ source: 'local', targetRouteCount: 2000,
-      stopAtUsableRouteCount });
+      stopAtUsableRouteCount: preparingForFleet, ...(preferRegional ? { preferRegional: true } : {}) });
     mergeRoadPreparation({ ...result, state: preparationResultState(result.status),
       stage: 'routes', phase: result.status, estimatedRemainingMs: null,
       bytes: null, totalBytes: null });
@@ -716,6 +764,8 @@ async function prepareRoadRoutes() {
         : 'Saved routes were checked. Add routes or lower the device count to support this fleet.');
     } else if (newPackSelected && !selectionError) {
       showToast('More routes selected. Vehicle road positions will be reassigned on the next transmission.');
+    } else if (!selectionError && roadStartBlocker() === null) {
+      showToast('Roads are ready. You can start transmission.');
     }
   } catch (error) {
     const message = (error.message || 'Route preparation failed')
@@ -730,6 +780,7 @@ async function prepareRoadRoutes() {
     }
   } finally {
     preparingRoads = false;
+    preparingForFleet = false;
     preparationStopRequested = false;
     useSavedRoutesAfterPause = false;
     roadDownloadMeter = null;
@@ -739,7 +790,7 @@ async function prepareRoadRoutes() {
 }
 
 async function startSimulation() {
-  if (!api || running || busy) return;
+  if (!api || running || busy || preparingRoads) return;
   const roadBlocker = roadStartBlocker();
   if (roadBlocker) {
     showRoadMaintenance();
@@ -755,7 +806,13 @@ async function startSimulation() {
       deviceCount: clampInteger(elements.deviceCount.value, 1, 50_000, 100)
     };
     settings = await api.saveSettings(config);
-    const metrics = await api.start(config);
+    if (config.movementMode === 'real-road' && config.road.selectedRoutePackDigests.join('|') !==
+        settings.road.selectedRoutePackDigests.join('|')) {
+      await refreshRoadCoverage();
+      const blocker = roadStartBlocker();
+      if (blocker) throw new Error(blocker);
+    }
+    const metrics = await api.start(config.movementMode === 'real-road' ? settings : config);
     running = true;
     setStatus('running');
     updateMetrics(metrics);
@@ -921,12 +978,27 @@ function clampInteger(value, minimum, maximum, fallback) {
 elements.deviceCount.addEventListener('input', () => {
   calculateComposition();
   if (settings?.movementMode === 'real-road') {
-    roadCoverageResult = null;
-    roadSelectionValid = false;
+    resetRoadCoverage();
     setControls();
-    scheduleRoadCoverageRefresh();
+    roadCoverageTimer = setTimeout(refreshRoadCoverage, 350);
   }
 });
+elements.movementModeInput.addEventListener('change', () => {
+  // Older synthetic profiles stored 50 km before any roads were used.
+  // Suggest the compact radius in the form, leaving saved road profiles alone.
+  if (!roadRadiusEdited && settings?.movementMode === 'synthetic' &&
+      settings.road.regionMode === 'single' && settings.road.radiusKm === 50 &&
+      !settings.road.selectedRoutePackDigests.length && !elements.roadRegionsInput.value.trim()) {
+    elements.roadRadiusInput.value = elements.movementModeInput.value === 'real-road' ? 5 : 50;
+  }
+  updateRoadForm();
+});
+elements.roadRegionsInput.addEventListener('input', updateRoadForm);
+elements.roadRadiusInput.addEventListener('input', () => {
+  roadRadiusEdited = true;
+  updateRoadForm();
+});
+elements.roadRegionalInput.addEventListener('change', updateRoadForm);
 elements.settingsButton.addEventListener('click', showSettings);
 elements.editTargetButton.addEventListener('click', showSettings);
 elements.closeSettingsButton.addEventListener('click', hideSettings);
@@ -934,23 +1006,52 @@ elements.cancelSettingsButton.addEventListener('click', hideSettings);
 elements.settingsModal.addEventListener('click', (event) => {
   if (event.target === elements.settingsModal) hideSettings();
 });
+function roadAreaChanged(next) {
+  if (next.road.regionMode !== settings.road.regionMode) return true;
+  if (next.road.regionMode === 'single') {
+    return next.baseLatitude !== settings.baseLatitude || next.baseLongitude !== settings.baseLongitude ||
+      next.road.radiusKm !== settings.road.radiusKm;
+  }
+  const previous = settings.road.regions;
+  return !Array.isArray(next.road.regions) || next.road.regions.length !== previous.length ||
+    next.road.regions.some((region, index) =>
+      ['id', 'centerLatitude', 'centerLongitude', 'radiusKm', 'fleetWeight'].some((key) =>
+        region?.[key] !== previous[index][key]));
+}
+
 elements.settingsForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  if (preparingRoads) return;
+  if (!settings || preparingRoads || running || busy) return;
+  const preferRegional = !elements.roadRegionalOption.hidden && elements.roadRegionalInput.checked;
   try {
     const next = readSettingsForm();
-    if (settings.movementMode !== 'real-road' && next.movementMode === 'real-road' &&
-        !window.confirm('Starting real-road mode places devices on verified cached roads. Their previous synthetic positions cannot be carried onto those roads. Continue?')) return;
-    if (settings.movementMode === 'real-road' && settings.scenarioSeed !== next.scenarioSeed &&
-        !window.confirm('Changing the scenario seed starts fresh road positions for the same IMEIs. Continue?')) return;
-    settings = await api.saveSettings(next);
-    elements.targetValue.textContent = `${settings.host}:${settings.port}`;
-    applySettings(settings);
+    if (next.movementMode === 'real-road') {
+      const changedArea = roadAreaChanged(next);
+      if (settings.movementMode !== 'real-road') {
+        if (!window.confirm('Use real roads? The app will reuse saved routes or download road data for your area. Vehicles will start on verified roads when you start transmission.')) return;
+      } else if ((changedArea || settings.scenarioSeed !== next.scenarioSeed) &&
+          !window.confirm('Changing the road area or seed starts fresh road positions for the same IMEIs. Continue?')) return;
+      if (changedArea) next.road.selectedRoutePackDigests = [];
+    }
+    busy = true;
+    setControls();
+    applySettings(await api.saveSettings(next));
+    if (settings.movementMode !== 'real-road') setStatus('idle');
+    elements.settingsModal.hidden = true;
     await refreshRoadCoverage();
-    hideSettings();
-    showToast('Settings saved');
   } catch (error) {
     showToast(error.message || 'Settings could not be saved', true);
+    return;
+  } finally {
+    busy = false;
+    setControls();
+  }
+  if (settings.movementMode === 'real-road' && roadPreparationEnabled &&
+      roadStartBlocker() && (preferRegional || !needsRoadRegionChange())) {
+    await prepareRoadRoutes({ preferRegional });
+  } else {
+    showToast(settings.movementMode === 'real-road' && !roadStartBlocker()
+      ? 'Settings saved. Local roads are ready for this fleet.' : 'Settings saved');
   }
 });
 elements.startButton.addEventListener('click', startSimulation);
@@ -958,13 +1059,14 @@ elements.stopButton.addEventListener('click', stopSimulation);
 elements.exportButton.addEventListener('click', exportImeis);
 elements.routePackSelect.addEventListener('change', selectRoadPacks);
 elements.prepareRoadButton.addEventListener('click', () => {
-  if (roadPreparation.resumeAvailable === false &&
-      ['candidates-exhausted', 'search-stalled', 'route-limit', 'geometry-limit'].includes(roadPreparation.status)) {
+  if (elements.prepareRoadButton.disabled) return;
+  if (roadCoverageError) return refreshRoadCoverage();
+  if (needsRoadRegionChange()) {
     showSettings();
     (settings.road?.regionMode === 'multi' ? elements.roadRegionsInput : elements.roadRadiusInput).focus();
     return;
   }
-  prepareRoadRoutes();
+  return prepareRoadRoutes();
 });
 async function pauseRoadPreparation(checkSavedRoutes = false) {
   if (!api || !preparingRoads || preparationStopRequested) return;

@@ -5,6 +5,7 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { validateRegions } = require('./region-planner');
 const { generateCandidates } = require('./candidate-planner');
+const { MAX_COMPACT_RADIUS_KM } = require('./compact-road-source');
 const { validateValhallaResponseWithSources } = require('./route-validator');
 const { createNoveltyIndex } = require('./diversity-evaluator');
 const { evaluateCoverage } = require('./route-capacity');
@@ -16,7 +17,8 @@ const LOCAL_ATTEMPT_LIMIT = 5000;
 const PUBLIC_ATTEMPT_LIMIT = 30;
 const LOCAL_BATCH_SIZE = 100;
 const LOCAL_BATCH_MAX_AGE_MS = 30_000;
-const MINIMUM_USABLE_ROUTE_COUNT = 500;
+const DEFAULT_CATALOG_MILESTONE = 500;
+const FLEET_PROPOSALS_PER_REGION = 96;
 const MAX_LOCAL_PLANNING_ROUNDS = 64;
 const LATER_ROUND_CANDIDATE_LIMIT = 2000;
 const MAX_EMPTY_PLANNING_ROUNDS = 3;
@@ -48,9 +50,19 @@ function catalogTargetReady(routeCount, targetRouteCount, composition, regions) 
   if (targetRouteCount <= 0 || routeCount < targetRouteCount) return false;
   if (targetRouteCount < 100) return true;
   return composition.cityRoutes >= Math.ceil(targetRouteCount * 0.4) &&
-    composition.regionalRoutes >= Math.ceil(targetRouteCount * 0.15) &&
+    (!regions.some((region) => region.radiusKm > MAX_COMPACT_RADIUS_KM) ||
+      composition.regionalRoutes >= Math.ceil(targetRouteCount * 0.15)) &&
     (!regions.some((region) => region.radiusKm >= 50) ||
       composition.intercityRoutes >= Math.ceil(targetRouteCount * 0.05));
+}
+
+function fleetRouteMinimum(regions, moving, continuous) {
+  // Match the diversity gate and the allocator's 50-device ceiling per route.
+  // This is only a lower bound. Actual road lengths, overlap, zone coverage
+  // and spaced parking are checked on the saved, reloaded route packs.
+  const required = continuous ? Math.max(3, Math.ceil(moving / 25)) : moving / 50;
+  return regions.reduce((sum, region) =>
+    sum + Math.max(1, Math.ceil(required * region.fleetWeight)), 0);
 }
 
 class RoutePreparationCoordinator {
@@ -148,8 +160,28 @@ class RoutePreparationCoordinator {
     if (typeof stopAtUsableRouteCount !== 'boolean') {
       throw new Error('Invalid usable-route milestone option');
     }
-    const usableMilestoneEnabled = bulkAllowed && targetRouteCount > MINIMUM_USABLE_ROUTE_COUNT &&
-      stopAtUsableRouteCount;
+    const fleetTours = bulkAllowed && stopAtUsableRouteCount && targetRouteCount > 0 &&
+      requestedMoving + requestedParked > 0;
+    const usableMilestoneEnabled = fleetTours || (bulkAllowed && stopAtUsableRouteCount &&
+      targetRouteCount > DEFAULT_CATALOG_MILESTONE);
+    const minimumUsableRouteCount = fleetTours
+      ? fleetRouteMinimum(normalized, requestedMoving, requireContinuousMotion)
+      : usableMilestoneEnabled ? DEFAULT_CATALOG_MILESTONE : 0;
+    const compactOnly = bulkAllowed && normalized.every((region) => region.radiusKm <= MAX_COMPACT_RADIUS_KM);
+    const noGainLimit = compactOnly ? 32 * normalized.length : MAX_LOCAL_ATTEMPTS_WITHOUT_GAIN;
+    if (compactOnly) {
+      // Limit each action by the map area so a large fleet on a tiny road
+      // network cannot spend the entire regional catalog budget in one pass.
+      const areaBudget = normalized.reduce((total, region) => total +
+        Math.max(FLEET_PROPOSALS_PER_REGION, Math.ceil(12 * region.radiusKm ** 2)), 0);
+      maxRequests = Math.min(maxRequests, areaBudget);
+    }
+    if (fleetTours) {
+      // A sparse map must not trigger a full catalog search on a small fleet.
+      // A further action continues from the saved attempt list.
+      maxRequests = Math.min(maxRequests, Math.max(FLEET_PROPOSALS_PER_REGION * normalized.length,
+        16 * minimumUsableRouteCount, Math.ceil(requestedParked / 3)));
+    }
     const sourceId = provider?.id || 'fossgis-valhalla-public';
     let sourceHealth = null;
     if (bulkAllowed) {
@@ -207,8 +239,6 @@ class RoutePreparationCoordinator {
         pointCount: pack?.pointCount || 0, dirty: false,
         sourceRequests: pack?.manifest.sourceRequests || 0 }];
     }));
-    const noveltyIndexes = new Map([...working].map(([id, item]) =>
-      [id, createNoveltyIndex(item.routes)]));
     const regionAttempts = new Map();
     const pendingAcceptedDigests = new Set();
     let pendingAcceptedRouteCount = 0;
@@ -225,7 +255,7 @@ class RoutePreparationCoordinator {
     let remainingCandidates = 0;
     const notify = (progress) => onProgress?.({ attempts, accepted, rejected,
       routeCount: countRoutes(), savedRouteCount: countSavedRoutes(), targetRouteCount,
-      minimumUsableRouteCount: MINIMUM_USABLE_ROUTE_COUNT,
+      minimumUsableRouteCount,
       attemptBudget: maxRequests, candidateCount, remainingCandidates, planningRound,
       planningRoundLimit: bulkAllowed ? MAX_LOCAL_PLANNING_ROUNDS : 1,
       attemptsSinceAccepted: attempts - lastAcceptedAttempt, ...progress });
@@ -245,27 +275,33 @@ class RoutePreparationCoordinator {
       }
       return { cityRoutes, regionalRoutes, intercityRoutes };
     };
-    const targetReady = () => catalogTargetReady(countRoutes(), targetRouteCount,
-      composition(), normalized);
+    const targetReady = () => countRoutes() >= targetRouteCount &&
+      catalogTargetReady(countRoutes(), targetRouteCount, composition(), normalized);
     const assess = () => evaluateCoverage(getPacks(), { regions: normalized,
       movingDevices: requestedMoving, parkedDevices: requestedParked,
       requireContinuousMotion, scenarioSeed: seed });
     let coverage = assess();
     let coverageStale = false;
-    const usableNow = () => countSavedRoutes() >= MINIMUM_USABLE_ROUTE_COUNT &&
+    const regionReady = (region) => region.routeCount > 0 &&
+      region.capacity >= region.requestedMoving &&
+      region.parkedPositionCapacity >= region.requestedParked &&
+      (!requireContinuousMotion || region.deficits.length === 0);
+    const usableNow = () => countSavedRoutes() >= minimumUsableRouteCount &&
       getPacks().length === normalized.length &&
-      coverage.regions.every((region) => region.routeCount > 0 &&
-        region.capacity >= region.requestedMoving &&
-        region.parkedPositionCapacity >= region.requestedParked) &&
+      coverage.regions.every(regionReady) &&
       coverage.parkedPositionCapacity >= coverage.requestedParked &&
       (!requireContinuousMotion || coverage.ready);
+    const readiness = () => {
+      if (fleetTours && !usableNow()) return 'incomplete';
+      if (targetRouteCount > 0 ? targetReady() : coverage.ready) return 'ready';
+      return usableMilestoneEnabled && usableNow() ? 'usable' : 'incomplete';
+    };
     notify({ phase: 'cache', coverage, composition: composition() });
-    let status = (targetRouteCount > 0 ? targetReady() : coverage.ready) ? 'ready' :
-      usableMilestoneEnabled && usableNow()
-        ? 'usable' : 'incomplete';
+    let status = readiness();
     const state = await this.#loadJobState(scope);
     const attempted = new Set(state.attempted);
     const planningKey = createHash('sha256').update(JSON.stringify({ seed,
+      ...(fleetTours ? { fleetTours: true } : {}),
       regions: normalized.map(({ id, centerLatitude, centerLongitude, radiusKm }) =>
         ({ id, centerLatitude, centerLongitude, radiusKm }))
         .sort((a, b) => a.id.localeCompare(b.id)) })).digest('hex');
@@ -315,10 +351,12 @@ class RoutePreparationCoordinator {
         await persistAttempted();
         pendingAcceptedRouteCount = 0;
         lastFlushAtMs = Date.now();
-        // Bulk catalog completion depends on route count and mix. Defer the
-        // full fleet/zone calculation until the final published generation.
-        if (targetRouteCount > 0) coverageStale = true;
-        else coverage = assess();
+        // Reassess only durable packs. Bulk expansion can defer the expensive
+        // allocator check until the final published generation.
+        coverageStale = targetRouteCount > 0 &&
+          !(usableMilestoneEnabled && countSavedRoutes() >= minimumUsableRouteCount);
+        if (!coverageStale) coverage = assess();
+        if (status === 'incomplete') status = readiness();
       }
     };
 
@@ -334,9 +372,11 @@ class RoutePreparationCoordinator {
         candidateCount = 0;
         remainingCandidates = 0;
         notify({ phase: 'planning', coverage });
-        candidates = generateCandidates(normalized, { seed, round,
+        candidates = generateCandidates(normalized, { seed, round, fleetTours,
           existingRoutes: getPacks().flatMap((pack) => pack.routes),
-          limit: bulkAllowed && round > 0 ? LATER_ROUND_CANDIDATE_LIMIT
+          limit: fleetTours || compactOnly
+            ? Math.max(FLEET_PROPOSALS_PER_REGION, Math.min(500, maxRequests)) * normalized.length
+            : bulkAllowed && round > 0 ? LATER_ROUND_CANDIDATE_LIMIT
             : bulkAllowed ? 5000 : 2000 });
         cursor = 0;
         candidateCount = candidates.length;
@@ -351,6 +391,7 @@ class RoutePreparationCoordinator {
         // Save accepted geometry before moving the resume cursor. Otherwise a
         // crash could skip a candidate whose route had not reached a pack.
         await flush();
+        if (status !== 'incomplete') return;
         if (hadAttempts) {
           search.noGainRounds = search.gainedInRound ? 0 :
             Math.min(MAX_CONSECUTIVE_NO_GAIN_ROUNDS, search.noGainRounds + 1);
@@ -389,12 +430,10 @@ class RoutePreparationCoordinator {
       };
       if (round < (bulkAllowed ? MAX_LOCAL_PLANNING_ROUNDS : 1)) loadRound();
       else status = 'candidates-exhausted';
-      while (attempts < maxRequests &&
-          status === 'incomplete' &&
-          (targetRouteCount > 0 ? !targetReady() : !coverage.ready)) {
+      while (attempts < maxRequests && status === 'incomplete') {
         if (signal?.aborted) { status = 'canceled'; break; }
         if (!provider) { status = 'cannot-prepare'; break; }
-        if (bulkAllowed && attemptsWithoutGain() >= MAX_LOCAL_ATTEMPTS_WITHOUT_GAIN) {
+        if (bulkAllowed && attemptsWithoutGain() >= noGainLimit) {
           await advanceRound();
           continue;
         }
@@ -412,9 +451,14 @@ class RoutePreparationCoordinator {
             (pendingAcceptedRouteCount > LOCAL_BATCH_SIZE - MAX_ROUTES_PER_CANDIDATE ||
               Date.now() - lastFlushAtMs >= LOCAL_BATCH_MAX_AGE_MS)) {
           await flush();
+          if (status !== 'incomplete') break;
         }
         const candidate = candidates[cursor++];
         remainingCandidates -= 1;
+        // Do not keep routing in a covered region while other packs lag.
+        // If only global parking is short, all regions remain eligible.
+        if (fleetTours && coverage.regions.some((region) => !regionReady(region)) &&
+            regionReady(coverage.regions.find((region) => region.id === candidate.regionId))) continue;
         const item = working.get(candidate.regionId);
         notify({ phase: 'request', candidateDigest: candidate.digest, coverage });
         let response;
@@ -474,6 +518,7 @@ class RoutePreparationCoordinator {
         try {
           validated = validateValhallaResponseWithSources(response, candidate, {
             region: item.region,
+            regionAllowanceKm: bulkAllowed && item.region.radiusKm <= MAX_COMPACT_RADIUS_KM ? 0 : undefined,
             maxSnapMeters: bulkAllowed && ['local', 'urban', 'depot'].includes(candidate.family) ? 350
               : bulkAllowed ? 800 : 1500
           });
@@ -484,6 +529,8 @@ class RoutePreparationCoordinator {
           continue;
         }
         let attributed = validated;
+        // Cached regions that already cover their fleet need no second index.
+        const noveltyIndex = item.noveltyIndex ||= createNoveltyIndex(item.routes);
         if (bulkAllowed) {
           try {
             attributed = [];
@@ -491,7 +538,6 @@ class RoutePreparationCoordinator {
             // Reused geometry is already verified in the selected route pack.
             // Check the existing footprint first, then retain the normal check
             // below as each newly accepted alternate updates the index.
-            const noveltyIndex = noveltyIndexes.get(item.region.id);
             for (const entry of validated.filter(({ route }) => noveltyIndex.check(route).accepted)) {
               let roadClassSummary;
               for (let call = 1; call <= LOCAL_RETRY_DELAYS_MS.length + 1; call += 1) {
@@ -555,7 +601,6 @@ class RoutePreparationCoordinator {
         for (const { route, roadClassSummary = null } of attributed) {
           if (roadClassSummary && ['local', 'urban', 'depot'].includes(candidate.family) &&
               roadClassSummary.localShare < 0.2) continue;
-          const noveltyIndex = noveltyIndexes.get(item.region.id);
           if (noveltyIndex.check(route).accepted) {
             if (item.routes.length >= LOCAL_TARGET_LIMIT) {
               status = 'route-limit';
@@ -595,41 +640,32 @@ class RoutePreparationCoordinator {
         search.gainedInRound = true;
         pendingAcceptedDigests.add(candidate.digest);
         pendingAcceptedRouteCount += newCount;
+        // Check small fleets after each additional route. For large catalogs
+        // grow the batch with the saved count to bound repeated allocation work.
+        const milestoneDue = usableMilestoneEnabled && countRoutes() >= minimumUsableRouteCount &&
+          (countSavedRoutes() < minimumUsableRouteCount ||
+            (fleetTours && pendingAcceptedRouteCount >= Math.ceil(countSavedRoutes() / 12)));
         if (!bulkAllowed || pendingAcceptedRouteCount >= LOCAL_BATCH_SIZE ||
             Date.now() - lastFlushAtMs >= LOCAL_BATCH_MAX_AGE_MS ||
-            (usableMilestoneEnabled && countRoutes() >= MINIMUM_USABLE_ROUTE_COUNT &&
-              countSavedRoutes() < MINIMUM_USABLE_ROUTE_COUNT) ||
-            (targetRouteCount > 0 && targetReady())) await flush();
-        if (usableMilestoneEnabled && countSavedRoutes() >= MINIMUM_USABLE_ROUTE_COUNT &&
-            coverageStale) {
-          // The milestone is based on the published pack, not routes still in
-          // memory. Recheck the actual fleet and parked-position capacity.
-          coverage = assess();
-          coverageStale = false;
-        }
+            milestoneDue || (!fleetTours && targetRouteCount > 0 && targetReady())) await flush();
         notify({ phase: 'accepted', accepted, attempts, coverage,
           routeCount: countRoutes(), targetRouteCount, composition: composition() });
-        status = (targetRouteCount > 0 ? targetReady() : coverage.ready) ? 'ready' :
-          usableMilestoneEnabled && usableNow()
-            ? 'usable' : 'incomplete';
         if (status === 'usable') notify({ phase: 'usable', status, coverage,
           routeCount: countRoutes(), savedRouteCount: countSavedRoutes(),
           composition: composition() });
       }
       if (status === 'incomplete' && bulkAllowed &&
-          attemptsWithoutGain() >= MAX_LOCAL_ATTEMPTS_WITHOUT_GAIN) await advanceRound();
+          attemptsWithoutGain() >= noGainLimit) await advanceRound();
     }
     // Publish the final batch on cancel, provider failure, or request-budget exhaustion.
     await flush();
     if (coverageStale) coverage = assess();
     if (pendingRejectedCount > 0) await persistAttempted();
+    if (status === 'request-limit' && usableMilestoneEnabled && usableNow()) status = readiness();
     if (status === 'incomplete' && maxRequests > 0 && attempts >= maxRequests) status = 'request-limit';
-    if (targetRouteCount > 0 && targetReady()) status = 'ready';
-    else if (usableMilestoneEnabled && ['incomplete', 'request-limit'].includes(status) &&
-        usableNow()) status = 'usable';
     return { status, packDigests: getPacks().map((pack) => pack.digest), coverage,
       routeCount: countRoutes(), savedRouteCount: countSavedRoutes(), targetRouteCount,
-      minimumUsableRouteCount: MINIMUM_USABLE_ROUTE_COUNT,
+      minimumUsableRouteCount,
       composition: composition(), attempts, accepted, rejected, attemptBudget: maxRequests,
       candidateCount, remainingCandidates, planningRound,
       planningRoundLimit: bulkAllowed ? MAX_LOCAL_PLANNING_ROUNDS : 1,

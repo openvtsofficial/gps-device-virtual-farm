@@ -22,6 +22,7 @@ const { BundledValhallaProvider } = require('../road/bundled-valhalla-provider')
 const { BundledGraphManager } = require('../road/bundled-graph-manager');
 const { RoutePreparationCoordinator } = require('../road/route-preparation-coordinator');
 const { evaluateCoverage } = require('../road/route-capacity');
+const { sameRegion } = require('../road/region-planner');
 const { FileLogger } = require('./file-logger');
 const { SettingsStore, pickSettings } = require('./settings-store');
 const { SimulatorController } = require('./simulator-controller');
@@ -101,11 +102,7 @@ async function loadSelectedRoadPacks(config, preloadedPacks = null) {
   const ids = new Set();
   for (const pack of packs) {
     const selectedRegion = config.road.regions.find((region) => region.id === pack.region.id);
-    if (!selectedRegion || ids.has(pack.region.id) ||
-        Math.abs(selectedRegion.centerLatitude - pack.region.centerLatitude) > 1e-6 ||
-        Math.abs(selectedRegion.centerLongitude - pack.region.centerLongitude) > 1e-6 ||
-        Math.abs(selectedRegion.radiusKm - pack.region.radiusKm) > 1e-6 ||
-        Math.abs(selectedRegion.fleetWeight - pack.region.fleetWeight) > 1e-6) {
+    if (!selectedRegion || ids.has(pack.region.id) || !sameRegion(pack.region, selectedRegion)) {
       throw new Error('Selected route packs must contain one current pack for each matching road region');
     }
     ids.add(pack.region.id);
@@ -156,7 +153,25 @@ function registerIpc() {
     if (simulatorStartPending || simulator?.worker || preparationController || roadPackSelectionPending) {
       throw new Error('Settings can be changed only while transmission and preparation are idle');
     }
-    const saved = await settingsStore.save(input || {});
+    let saved;
+    if ((input?.movementMode ?? settingsStore.get().movementMode) === 'real-road') {
+      roadPackSelectionPending = true;
+      try {
+        const previous = settingsStore.get();
+        const config = createRuntimeConfig(input || {});
+        const { regions, selectedRoutePackDigests } = config.road;
+        if (previous.movementMode !== 'real-road' || selectedRoutePackDigests.length !== regions.length ||
+            previous.road.regions.length !== regions.length ||
+            regions.some((region, index) => !sameRegion(previous.road.regions[index], region))) {
+          config.road.selectedRoutePackDigests = await routePackStore.restoreSelection(regions, selectedRoutePackDigests);
+        }
+        saved = await settingsStore.save(publicSettings(config));
+      } finally {
+        roadPackSelectionPending = false;
+      }
+    } else {
+      saved = await settingsStore.save(input || {});
+    }
     log({
       timestamp: new Date().toISOString(),
       level: 'info',
@@ -254,14 +269,12 @@ function registerIpc() {
         selected.length === config.road.regions.length &&
         new Set(selectedRegionIds).size === selected.length && loadErrors.length === 0,
       localRouterReady: localReady,
-      preparationEnabled: bundledAvailable || publicRoutePreparationEnabled(),
+      preparationEnabled: bundledAvailable,
       preparationMessage: localReady
-        ? 'Local OpenStreetMap routing is ready. Prepare up to 2,000 city and regional routes. Map data and verified routes stay on this computer. © OpenStreetMap contributors.'
+        ? 'The road map is cached. The app verifies routes for this fleet locally. © OpenStreetMap contributors.'
         : bundledAvailable
-          ? 'The app downloads OpenStreetMap data for your saved region and builds the local road graph on first use. Later builds reuse the local map. Internet and disk space are needed for a new region. © OpenStreetMap contributors.'
-        : publicRoutePreparationEnabled()
-          ? 'Bundled road routing is unavailable. Public demo preparation is limited to 30 requests.'
-          : 'The bundled road engine is unavailable. Reinstall the Windows desktop app.'
+          ? 'The first build downloads nearby OpenStreetMap roads or a larger regional map. Later builds reuse the local map. © OpenStreetMap contributors.'
+          : 'Building road maps requires Windows x64 with the bundled road engine. Verified local routes can still be used.'
     };
   });
 
@@ -273,18 +286,17 @@ function registerIpc() {
     if (!Array.isArray(digests) || digests.length > 8) throw new Error('Choose at most eight route packs');
     roadPackSelectionPending = true;
     try {
-      const selectedPacks = await loadRoadPacksWithinBudget(digests);
-      if (new Set(selectedPacks.map((pack) => pack.region.id)).size !== selectedPacks.length) {
-        throw new Error('Choose only one route-pack generation per region');
-      }
       const current = settingsStore.get();
+      const selectedPacks = digests.length === 0 ? [] : await loadSelectedRoadPacks({
+        road: { ...current.road, selectedRoutePackDigests: digests }
+      });
       if (current.road.selectedRoutePackDigests.length > 0 &&
           current.road.selectedRoutePackDigests.join('|') !== digests.join('|') &&
           options.startFresh !== true) {
         throw new Error('Changing route packs starts fresh road positions; confirm the reset first');
       }
       for (const pack of selectedPacks) await routePackStore.selectPack(pack.digest, pack.region.id);
-      return settingsStore.save({ road: { ...current.road, selectedRoutePackDigests: digests } });
+      return await settingsStore.save({ road: { ...current.road, selectedRoutePackDigests: digests } });
     } finally {
       roadPackSelectionPending = false;
     }
@@ -296,6 +308,7 @@ function registerIpc() {
       throw new Error('Route preparation needs an idle simulator and route selection');
     }
     const config = createRuntimeConfig({});
+    if (config.movementMode !== 'real-road') throw new Error('Save Real roads data settings first');
     preparationController = new AbortController();
     preparationPromise = (async () => {
       const progress = new RoadPreparationProgress({
@@ -315,6 +328,7 @@ function registerIpc() {
         if (input.source === 'local') {
           await graphManager.ensureGraphs(config.road.regions, {
             signal: preparationController.signal,
+            preferRegional: input.preferRegional === true,
             onProgress: (event) => progress.update(event)
           });
           localRouterHealth.checkedAt = 0;

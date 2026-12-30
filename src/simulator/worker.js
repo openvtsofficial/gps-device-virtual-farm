@@ -5,6 +5,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { DeviceFarm } = require('./device-farm');
 const { validateConfig } = require('./config');
+const { generateImei, movingDeviceCount } = require('./imei');
 const { RoutePackStore, MAX_ACTIVE_ROUTE_POINTS } = require('../road/route-pack-store');
 const { RoadCheckpointStore } = require('../main/road-checkpoint-store');
 
@@ -61,7 +62,22 @@ async function loadRoadContext(config, context) {
   }
   checkpointStore = new RoadCheckpointStore(context.dataDirectory, checkpointIdentity(config));
   const saved = await checkpointStore.load();
-  return { roadPacks, restoredRoadStates: saved?.states || null };
+  if (!saved) return { roadPacks, restoredRoadStates: null };
+
+  // A run is keyed by its seed and packs, so a resized fleet shares the old
+  // snapshot. Only active IMEIs retaining their role can reserve old slots.
+  // Changed roles get fresh assignments. The allocator validates all resumes.
+  const previous = new Map(saved.states.map((state) => [state.imei, state]));
+  const restoredRoadStates = new Map();
+  const movingCount = movingDeviceCount(config.deviceCount, config.movingPercent);
+  for (let index = 0; index < config.deviceCount; index += 1) {
+    const imei = generateImei(index);
+    const state = previous.get(imei);
+    if (!state) continue;
+    if (typeof state.moving !== 'boolean') throw new Error(`Invalid road checkpoint role for ${imei}`);
+    if (state.moving === (index < movingCount)) restoredRoadStates.set(imei, state);
+  }
+  return { roadPacks, restoredRoadStates };
 }
 
 function startCheckpointTimer() {

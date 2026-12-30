@@ -6,6 +6,7 @@ const MAX_STEP_MS = 15_000;
 const INTEGRATION_STEP_MS = 1_000;
 const ACCELERATION_MPS2 = 1.5;
 const BRAKING_MPS2 = 2.5;
+const MAX_TRACK_DEVIATION_METERS = 3;
 const validatedImmutableRoutes = new WeakSet();
 
 const FAMILY_CRUISE_KPH = Object.freeze({
@@ -86,7 +87,9 @@ class RoadMovementModel {
     if (!this.available) next.currentSpeedMps = 0;
 
     const point = pointAtDistance(this.route, next.cursorMeters);
-    if (next.currentSpeedMps > 0) next.headingDegrees = point.course;
+    if (next.currentSpeedMps > 0 || next.cursorMeters !== this.state.cursorMeters) {
+      next.headingDegrees = point.course;
+    }
     const gpsPoint = Object.freeze({
       latitude: round6(point.latitude),
       longitude: round6(point.longitude),
@@ -156,52 +159,100 @@ class RoadMovementModel {
 }
 
 function advanceState(route, stopMeters, state, elapsedMs, speedSeed, stopSeed) {
+  if (!elapsedMs) return;
+  if (state.phase === 'dwelling') {
+    const waited = Math.min(state.dwellRemainingMs, elapsedMs);
+    state.dwellRemainingMs -= waited;
+    elapsedMs -= waited;
+    if (state.dwellRemainingMs === 0) state.phase = 'moving';
+    if (!elapsedMs) return;
+  }
+
+  // Keep distance monotonic through a closed tour's seam. A reporting
+  // interval can cover at most one lap, and never skip a scheduled stop.
+  const start = state.cursorMeters;
+  const afterSeam = stopMeters[0] ?? start;
+  const limit = stopMeters[state.nextStopIndex] ??
+    (route.closedLoop ? route.lengthMeters + afterSeam : route.lengthMeters);
+  let proposed = start;
   let remainingMs = elapsedMs;
-  while (remainingMs > 0) {
+  while (remainingMs > 0 && proposed < limit) {
     const stepMs = Math.min(remainingMs, INTEGRATION_STEP_MS);
     remainingMs -= stepMs;
-    if (state.phase === 'dwelling') {
-      state.dwellRemainingMs = Math.max(0, state.dwellRemainingMs - stepMs);
-      state.currentSpeedMps = 0;
-      if (state.dwellRemainingMs === 0) state.phase = 'moving';
-      continue;
-    }
-    if (state.phase !== 'moving') break;
-
-    const targetMps = targetSpeedKph(route, state.cursorMeters, speedSeed) / 3.6;
+    const targetMps = targetSpeedKph(route, tourCursor(route, proposed), speedSeed) / 3.6;
     const seconds = stepMs / 1000;
     const oldSpeed = state.currentSpeedMps;
     const adjustment = clamp(targetMps - oldSpeed,
       -BRAKING_MPS2 * seconds, ACCELERATION_MPS2 * seconds);
     const newSpeed = Math.max(0, oldSpeed + adjustment);
     const traveledMeters = (oldSpeed + newSpeed) * 0.5 * seconds;
-    const nextStop = stopMeters[state.nextStopIndex];
-    const distanceToStop = nextStop === undefined ? Infinity : nextStop - state.cursorMeters;
-    const distanceToEnd = route.lengthMeters - state.cursorMeters;
-    const traveled = Math.min(traveledMeters, distanceToStop, distanceToEnd);
-    state.cursorMeters += Math.max(0, traveled);
+    proposed = Math.min(limit, proposed + traveledMeters);
     state.currentSpeedMps = newSpeed;
+  }
 
-    if (distanceToStop <= traveledMeters && distanceToStop <= distanceToEnd) {
-      state.cursorMeters = nextStop;
-      state.currentSpeedMps = 0;
-      state.phase = 'dwelling';
-      state.dwellRemainingMs = 5_000 + (stopSeed % 11) * 1_000;
-      state.nextStopIndex += 1;
-      continue;
-    }
-    if (distanceToEnd <= traveledMeters) {
-      state.currentSpeedMps = 0;
-      if (route.closedLoop) {
-        state.cursorMeters = 0;
-        state.completedTours += 1;
-        state.nextStopIndex = 0;
-      } else {
-        state.cursorMeters = route.lengthMeters;
-        state.phase = 'terminal';
+  // A receiver normally draws straight lines between GT06 reports. Slow down
+  // for a missed bend rather than cutting across a block or sending extra fixes.
+  state.cursorMeters = followBends(route, start, proposed);
+  if (state.cursorMeters < proposed) {
+    state.currentSpeedMps = Math.min(95 / 3.6, (state.cursorMeters - start) * 1000 / elapsedMs);
+  }
+  if (route.closedLoop && state.cursorMeters >= route.lengthMeters) {
+    // Preserve the exact first stop value after adding and removing a lap.
+    state.cursorMeters = state.cursorMeters === limit ? afterSeam : tourCursor(route, state.cursorMeters);
+    state.completedTours += 1;
+    state.nextStopIndex = 0;
+  }
+  if (state.cursorMeters === stopMeters[state.nextStopIndex]) {
+    state.currentSpeedMps = 0;
+    state.dwellRemainingMs = Math.max(0, 5_000 + (stopSeed % 11) * 1_000 - remainingMs);
+    state.phase = state.dwellRemainingMs ? 'dwelling' : 'moving';
+    state.nextStopIndex += 1;
+  } else if (!route.closedLoop && state.cursorMeters === route.lengthMeters) {
+    state.currentSpeedMps = 0;
+    state.phase = 'terminal';
+  }
+}
+
+function tourCursor(route, distance) {
+  return route.closedLoop && distance >= route.lengthMeters ? distance - route.lengthMeters : distance;
+}
+
+// Check only vertices traversed this tick. Split the chord at its worst
+// deviation and recheck the prefix for closely spaced turns and hairpins.
+function followBends(route, start, end) {
+  const distances = route.cumulativeMeters;
+  const first = segmentAtDistance(distances, start) + 1;
+  if (distances[first] >= end) return end;
+  const from = pointAtDistance(route, start);
+  const north = 111_320;
+  const east = north * Math.cos(from.latitude * Math.PI / 180);
+  for (let pass = 0; pass < 6; pass += 1) {
+    const to = pointAtDistance(route, tourCursor(route, end));
+    const dx = normalizeLongitude(to.longitude - from.longitude) * east;
+    const dy = (to.latitude - from.latitude) * north;
+    const squaredLength = dx * dx + dy * dy;
+    let maxError = MAX_TRACK_DEVIATION_METERS ** 2;
+    let split = end;
+    for (let index = first; index < distances.length * 2; index += 1) {
+      const wrapped = index >= distances.length;
+      const vertexIndex = wrapped ? index - distances.length : index;
+      const position = distances[vertexIndex] + (wrapped ? route.lengthMeters : 0);
+      if (position >= end) break;
+      const vertex = route.points[vertexIndex];
+      const x = normalizeLongitude(vertex.longitude - from.longitude) * east;
+      const y = (vertex.latitude - from.latitude) * north;
+      const t = squaredLength ? clamp((dx * x + dy * y) / squaredLength, 0, 1) : 0;
+      const error = (x - t * dx) ** 2 + (y - t * dy) ** 2;
+      if (error > maxError) {
+        maxError = error;
+        split = position;
       }
     }
+    if (split === end) return end;
+    end = split;
   }
+  // Bound work on unusually dense geometry. The next vertex is always safe.
+  return distances[first];
 }
 
 function targetSpeedKph(route, cursorMeters, speedSeed) {
@@ -288,6 +339,7 @@ function validateRoute(route) {
     const point = route.points[index];
     if (!point || !Number.isFinite(point.latitude) || !Number.isFinite(point.longitude) ||
         Math.abs(point.latitude) > 90 || Math.abs(point.longitude) > 180 ||
+        !Number.isFinite(route.cumulativeMeters[index]) ||
         (index > 0 && route.cumulativeMeters[index] <= route.cumulativeMeters[index - 1])) {
       throw new Error('Invalid verified road geometry');
     }

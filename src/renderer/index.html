@@ -99,6 +99,7 @@
               </div>
               <span id="roadPreparationBadge" class="road-preparation-badge">Not started</span>
             </div>
+            <p id="roadRegionSummary" class="road-region-summary"></p>
             <ol class="road-preparation-steps" aria-label="Preparation stages">
               <li id="roadMapStep">Download map</li>
               <li id="roadGraphStep">Build road graph</li>
@@ -109,10 +110,14 @@
               <div class="road-progress-label"><span id="roadStageProgressLabel">Downloading map</span><span id="roadStageProgressValue"></span></div>
               <div id="roadStageTrack" class="road-progress-track" role="progressbar" aria-label="Current preparation stage"><span id="roadStageBar"></span></div>
             </div>
-            <div class="road-target-progress">
-              <div class="road-progress-label"><strong>Optional library goal</strong><strong id="roadRouteCount">0 / 2,000</strong></div>
+            <div id="roadTargetProgress" class="road-target-progress">
+              <div class="road-progress-label"><strong id="roadTargetLabel">Optional library goal</strong><strong id="roadRouteCount">0 / 2,000</strong></div>
               <div id="roadRouteTrack" class="road-progress-track" role="progressbar" aria-label="Verified routes" aria-valuemin="0" aria-valuemax="2000" aria-valuenow="0"><span id="roadRouteBar"></span></div>
               <span id="roadRoutePercent" class="road-route-percent">0% of optional goal</span>
+            </div>
+            <div class="road-preparation-actions" id="roadPreparationActions" hidden>
+              <button id="cancelPreparationButton" class="secondary-button" type="button" hidden>Pause and save</button>
+              <button id="useSavedRoutesButton" class="secondary-button" type="button" hidden>Pause and check saved routes</button>
             </div>
             <p id="roadFleetReadiness" class="road-fleet-readiness" role="status" aria-live="polite">Routes can be used before the optional library goal when they support this fleet.</p>
             <div class="road-preparation-metrics">
@@ -124,11 +129,7 @@
             <p id="roadPreparationMix" class="road-preparation-mix" hidden></p>
             <p id="roadPreparationEta" class="road-preparation-eta">Time remaining: estimating…</p>
             <p id="roadPreparationAdvice" class="road-preparation-advice" hidden></p>
-            <div class="road-preparation-actions">
-              <button id="cancelPreparationButton" class="secondary-button" type="button" hidden>Pause and save</button>
-              <button id="useSavedRoutesButton" class="secondary-button" type="button" hidden>Pause and check saved routes</button>
-              <span id="roadPreparationSavedNote">Verified routes are saved locally and reused when you continue.</span>
-            </div>
+            <p id="roadPreparationSavedNote" class="road-preparation-actions">Verified routes are saved locally and reused when you continue.</p>
           </section>
 
           <div class="target-row">
@@ -288,7 +289,7 @@
               <span>Movement mode</span>
               <select id="movementModeInput">
                 <option value="synthetic">Synthetic (default)</option>
-                <option value="real-road">Real roads from local route packs</option>
+                <option value="real-road">Real roads data</option>
               </select>
             </label>
             <label>
@@ -300,6 +301,11 @@
               <input id="roadRadiusInput" type="number" min="2" max="350" step="1" required>
             </label>
           </div>
+          <p id="roadSaveHint" class="road-save-hint" hidden></p>
+          <label id="roadRegionalOption" class="road-gate-label" hidden>
+            <input id="roadRegionalInput" type="checkbox">
+            Use a full regional map for this build if routes are missing. This can download several GB.
+          </label>
           <label class="road-region-label" for="roadRegionsInput">Optional multiple regions (JSON array)</label>
           <textarea id="roadRegionsInput" rows="3" spellcheck="false" placeholder='[{"id":"north","centerLatitude":28.7,"centerLongitude":77.2,"radiusKm":50,"fleetWeight":0.5}, ...]'></textarea>
           <label class="road-gate-label"><input id="roadDiversityGateInput" type="checkbox" checked> Require route diversity and continuous motion for the configured fleet</label>
@@ -331,7 +337,7 @@
           <p class="form-help">A controlled ramp prevents a connection storm from hiding the target system's steady-state performance.</p>
           <div class="modal-actions">
             <button id="cancelSettingsButton" class="secondary-button" type="button">Cancel</button>
-            <button class="save-button" type="submit">Save settings</button>
+            <button id="saveSettingsButton" class="save-button" type="submit">Save settings</button>
           </div>
         </form>
       </section>

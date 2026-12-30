@@ -22,7 +22,7 @@ const DEFAULT_CONFIG = Object.freeze({
   scenarioSeed: 'default',
   road: {
     regionMode: 'single',
-    radiusKm: 50,
+    radiusKm: 5,
     regions: [],
     selectedRoutePackDigests: [],
     requireEnterpriseDiversityGate: true,

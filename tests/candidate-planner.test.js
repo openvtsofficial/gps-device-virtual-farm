@@ -59,6 +59,27 @@ test('small regions stay within bounds and still provide short route proposals',
       longitude: small.centerLongitude }) < 2_000)));
 });
 
+test('first fleet pass starts at the saved center and spreads closed tours across nearby zones', () => {
+  const center = { latitude: metro.centerLatitude, longitude: metro.centerLongitude };
+  for (const radiusKm of [2, 5, 50]) {
+    const regions = [{ ...metro, radiusKm }];
+    const options = { seed: 'local-fleet', fleetTours: true, limit: 96 };
+    const tours = generateCandidates(regions, options);
+    assert.deepEqual(tours, generateCandidates(regions, options));
+    assert.deepEqual(tours[0].locations[0], center);
+    assert.equal(new Set(tours.slice(0, 5).map((tour) => tour.zoneIds[0])).size, 5);
+    assert.equal(new Set(tours.map((tour) => tour.digest)).size, tours.length);
+    const later = generateCandidates(regions, { ...options, round: 1 });
+    assert.notDeepEqual(later[0].locations[0], center);
+    for (const tour of [...tours, ...later]) {
+      assert.equal(tour.closedLoop, true);
+      assert.deepEqual(tour.locations.at(-1), tour.locations[0]);
+      assert.equal(new Set(tour.locations.map((point) => JSON.stringify(point))).size, 3);
+      assert.ok(tour.locations.every((point) => distanceMeters(center, point) <= radiusKm * 1000));
+    }
+  }
+});
+
 test('later planning rounds replenish geographically distinct proposals deterministically', () => {
   const first = generateCandidates([metro], { seed: 'replenish', limit: 2000 });
   const second = generateCandidates([metro], { seed: 'replenish', limit: 2000, round: 1 });

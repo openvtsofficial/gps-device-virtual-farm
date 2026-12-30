@@ -54,7 +54,7 @@ function normalizeRoad(input, baseLatitude, baseLongitude) {
   if (regionMode !== 'single' && regionMode !== 'multi') {
     throw new Error('Road region mode must be single or multi');
   }
-  const radiusKm = requireFinite(input.radiusKm ?? 50, 'Road radius', 2, 350);
+  const radiusKm = requireFinite(input.radiusKm ?? DEFAULT_CONFIG.road.radiusKm, 'Road radius', 2, 350);
   const suppliedRegions = input.regions ?? [];
   if (!Array.isArray(suppliedRegions) || suppliedRegions.length > 8) {
     throw new Error('Road regions must be an array of at most 8 regions');
