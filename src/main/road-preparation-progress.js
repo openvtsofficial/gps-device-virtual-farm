@@ -1,17 +1,12 @@
 'use strict';
 
-const MAP_PHASES = new Set(['map-index', 'map-select', 'download', 'downloaded',
-  'clip', 'clipped', 'merge', 'merged', 'build', 'graph-ready']);
 const THROTTLED_PHASES = new Set(['request', 'accepted', 'rejected']);
-const BLOCKED_RESULTS = new Set(['provider-unavailable', 'road-attributes-unavailable',
-  'graph-changed', 'geometry-limit', 'route-limit', 'rate-limited',
-  'BUDGET_EXHAUSTED', 'PROVIDER_DISABLED', 'PROVIDER_COOLDOWN',
-  'search-stalled', 'candidates-exhausted']);
+const BLOCKED_RESULTS = new Set(['provider-unavailable', 'geometry-limit', 'route-limit',
+  'rate-limited', 'BUDGET_EXHAUSTED', 'PROVIDER_COOLDOWN', 'search-stalled', 'candidates-exhausted']);
 
 class RoadPreparationProgress {
-  constructor({ store, scope, emit, now = Date.now, targetRouteCount = 2000,
-    attemptBudget = 4000, onPersistenceError, signal, preferRegional = false,
-    stopAtUsableRouteCount = false } = {}) {
+  constructor({ store, scope, emit, now = Date.now, targetRouteCount = 3,
+    attemptBudget = 3, onPersistenceError, signal } = {}) {
     if (!store || typeof store.read !== 'function' || typeof store.write !== 'function' ||
         typeof scope !== 'string' || typeof emit !== 'function' || typeof now !== 'function') {
       throw new Error('Road preparation progress needs storage and an event target');
@@ -26,8 +21,8 @@ class RoadPreparationProgress {
     this.pausedMs = 0;
     this.downloadSamples = [];
     this.downloadKey = null;
-    this.status = { state: 'running', stage: 'map', phase: 'starting',
-      canPause: false, preferRegional, stopAtUsableRouteCount,
+    this.status = { state: 'running', stage: 'routes', phase: 'starting',
+      canPause: false, minimumUsableRouteCount: targetRouteCount,
       routeCount: 0, savedRouteCount: 0, targetRouteCount, attempts: 0,
       accepted: 0, rejected: 0, attemptBudget, estimatedRemainingMs: null };
     this.startedAt = now();
@@ -110,6 +105,7 @@ class RoadPreparationProgress {
   async start() {
     const previous = await this.store.read(this.scope);
     if (previous) {
+      this.status.sampleCursor = previous.sampleCursor;
       this.status.routeCount = previous.savedRouteCount ?? previous.routeCount ?? 0;
       this.status.savedRouteCount = previous.savedRouteCount ?? previous.routeCount ?? 0;
     }
@@ -148,11 +144,11 @@ class RoadPreparationProgress {
 
   update(progress) {
     const now = this.now();
-    const stage = MAP_PHASES.has(progress.phase)
-      ? progress.phase === 'graph-ready' ? 'routes' : progress.phase
+    const stage = ['download', 'downloaded'].includes(progress.phase) ? 'download'
       : progress.phase === 'saved' ? 'saving' : 'routes';
     this.status.stage = stage;
     this.status.phase = progress.phase || 'working';
+    if (progress.sampleCursor) this.status.sampleCursor = progress.sampleCursor;
     if (progress.phase === 'download' || progress.phase === 'downloaded') this.#updateDownload(progress);
     if (progress.phase !== 'download' || this.pauseGate) this.#clearSpeed();
     this.status.canPause = progress.canPause === true ||
@@ -208,10 +204,12 @@ class RoadPreparationProgress {
       : result.status === 'canceled' ? 'canceled'
         : BLOCKED_RESULTS.has(result.status) ? 'blocked' : 'incomplete';
     this.status.status = result.status;
+    if (result.sampleCursor) this.status.sampleCursor = result.sampleCursor;
+    if (result.status === 'canceled') delete this.status.transfer;
     this.status.stage = 'complete';
     this.status.phase = 'complete';
     this.status.estimatedRemainingMs = null;
-    if (result.status === 'ready') delete this.status.reason;
+    if (result.status === 'ready' || result.status === 'usable') delete this.status.reason;
     else this.status.reason = String(result.statusDetail || result.reason || result.status).slice(0, 300);
     if (typeof result.statusDetail === 'string') this.status.statusDetail = result.statusDetail;
     else delete this.status.statusDetail;

@@ -13,6 +13,7 @@ const MAX_PACK_BYTES = 128 * 1024 * 1024;
 // and worker. Keep the combined active catalog well below the binary file limit.
 const MAX_ACTIVE_ROUTE_POINTS = 2_000_000;
 const MAX_ROUTES_PER_PACK = 2_500;
+const MAX_MANIFEST_BYTES = 4 * 1024 ** 2;
 const ROAD_CLASSES = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary',
   'unclassified', 'residential', 'service_other']);
 const ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -112,7 +113,7 @@ function encodeRoutes(routes, region) {
       proposedPointCount * 16 > MAX_PACK_BYTES) throw new Error('Route pack exceeds active geometry point limit');
   const validated = routes.map((route) => {
     const initial = validateRoute(route, region);
-    // Valhalla polyline6 and previously loaded packs already contain exact
+    // Previously loaded packs already contain exact
     // microdegree coordinates. Avoid copying and validating their geometry a
     // second time on every append; still revalidate if quantization changes it.
     if (initial.points.every((point) =>
@@ -267,7 +268,7 @@ class RoutePackStore {
     }
   }
 
-  async writePack({ region, routes, provider = { id: 'fossgis-valhalla-public', costing: 'auto' }, sourceRequests = 0 }) {
+  async writePack({ region, routes, provider = { id: 'osm-driving-loops', costing: 'auto' }, sourceRequests = 0 }) {
     if (!region || !ID_PATTERN.test(region.id) || !Number.isFinite(region.centerLatitude) ||
         !Number.isFinite(region.centerLongitude) || !Number.isFinite(region.radiusKm) ||
         region.radiusKm < 2 || region.radiusKm > 500 || !Array.isArray(routes) || routes.length === 0) {
@@ -283,6 +284,8 @@ class RoutePackStore {
       attribution: '© OpenStreetMap contributors', checksums };
     const digest = sha256(stableJson(body));
     const manifest = { ...body, routePackDigest: digest };
+    const encodedManifest = JSON.stringify(manifest);
+    if (Buffer.byteLength(encodedManifest) > MAX_MANIFEST_BYTES) throw new Error('Route manifest too large');
     const regionRoot = path.join(this.rootDir, 'regions', region.id);
     const finalDir = path.join(regionRoot, digest);
     await fs.mkdir(regionRoot, { recursive: true });
@@ -301,7 +304,7 @@ class RoutePackStore {
     await fs.mkdir(temporary);
     try {
       await writeDurable(path.join(temporary, 'ATTRIBUTION.txt'), ATTRIBUTION);
-      await writeDurable(path.join(temporary, 'manifest.json'), JSON.stringify(manifest));
+      await writeDurable(path.join(temporary, 'manifest.json'), encodedManifest);
       await fs.rename(temporary, finalDir);
     } catch (error) {
       await fs.rm(temporary, { recursive: true, force: true });
@@ -331,7 +334,7 @@ class RoutePackStore {
         if (error.code === 'ENOENT') continue;
         throw error;
       }
-      if (raw.length > 2_000_000) throw new Error('Route manifest too large');
+      if (raw.length > MAX_MANIFEST_BYTES) throw new Error('Route manifest too large');
       const manifest = JSON.parse(raw.toString('utf8'));
       if (manifest.schemaVersion !== SCHEMA_VERSION || manifest.routePackDigest !== digest || manifest.region?.id !== id ||
           ![LEGACY_GEOMETRY_STORAGE, GEOMETRY_STORAGE].includes(manifest.geometryStorage) ||
@@ -494,7 +497,7 @@ class RoutePackStore {
         const selected = index?.selected[id] === entry.name;
         try {
           const raw = await fs.readFile(path.join(regionRoot, id, entry.name, 'manifest.json'));
-          if (raw.length > 2_000_000) throw new Error('manifest too large');
+          if (raw.length > MAX_MANIFEST_BYTES) throw new Error('manifest too large');
           const manifest = JSON.parse(raw.toString('utf8'));
           const { routePackDigest, ...body } = manifest;
           if (routePackDigest !== entry.name || sha256(stableJson(body)) !== entry.name ||
@@ -520,4 +523,4 @@ class RoutePackStore {
   }
 }
 
-module.exports = { RoutePackStore, SCHEMA_VERSION, MAX_ACTIVE_ROUTE_POINTS, MAX_ROUTES_PER_PACK };
+module.exports = { RoutePackStore, SCHEMA_VERSION, MAX_ACTIVE_ROUTE_POINTS, MAX_ROUTES_PER_PACK, MAX_MANIFEST_BYTES };

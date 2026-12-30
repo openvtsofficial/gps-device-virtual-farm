@@ -13,14 +13,14 @@ function rendererHarness() {
   let loadInitialSettings;
   const createElement = () => ({
     textContent: '', value: '', hidden: false, disabled: false,
-    dataset: {}, style: {}, className: '', selectedOptions: [],
+    dataset: {}, style: {}, className: '', children: [],
     listeners: {}, focused: false,
     previousElementSibling: { textContent: '' },
     addEventListener(type, callback) { this.listeners[type] = callback; },
     setAttribute() {}, removeAttribute() {},
     showModal() { this.open = true; }, close() { this.open = false; },
     querySelector() { return createElement(); },
-    replaceChildren() {}, append() {}, focus() { this.focused = true; }
+    replaceChildren() { this.children = []; }, append(...items) { this.children.push(...items); }, focus() { this.focused = true; }
   });
   const document = {
     getElementById(id) {
@@ -53,168 +53,98 @@ function rendererHarness() {
   return { context, element: (id) => elements.get(id), loadInitialSettings };
 }
 
-test('restored exhausted catalog shows partial progress and region action', () => {
-  const { context, element } = rendererHarness();
-  vm.runInContext(`mergeRoadPreparation({ state: 'blocked', status: 'candidates-exhausted',
-    resumeAvailable: false, stage: 'complete', routeCount: 169, targetRouteCount: 2000,
-    attempts: 1282, accepted: 169, rejected: 1113, planningRound: 64,
-    planningRoundLimit: 64, remainingCandidates: 0,
-    composition: { cityRoutes: 122, regionalRoutes: 47, intercityRoutes: 24 } });
-    setControls();`, context);
-  assert.match(element('roadRouteCount').textContent, /^169 \/ 2,000$/);
-  assert.equal(element('roadRouteBar').style.width, '8%');
-  assert.equal(element('prepareRoadButton').textContent, 'Adjust road region');
-  element('settingsModal').hidden = true;
-  element('prepareRoadButton').listeners.click();
-  assert.equal(element('settingsModal').hidden, false);
-  assert.equal(element('roadRadiusInput').focused, true);
-  assert.match(element('roadPreparationAdvice').textContent, /Change the base point or radius/);
-  assert.match(element('roadPreparationMix').textContent, /City 122\/800/);
-  assert.notEqual(element('roadPreparationBadge').textContent, 'Target complete');
-});
-
-test('active route progress shows measured ETA and resumable cancellation control', () => {
-  const { context, element } = rendererHarness();
-  vm.runInContext(`preparingRoads = true;
-    mergeRoadPreparation({ state: 'running', stage: 'routes', phase: 'accepted',
-      routeCount: 200, savedRouteCount: 175, targetRouteCount: 2000,
-      attempts: 40, accepted: 8, rejected: 32, attemptBudget: 4000,
-      estimatedRemainingMs: 30 * 60 * 1000 });
-    setControls();`, context);
-  assert.equal(element('roadRouteBar').style.width, '10%');
-  assert.match(element('roadPreparationEta').textContent, /about 30 min/);
-  assert.match(element('roadPreparationSearch').textContent, /175 saved locally/);
-  assert.equal(element('cancelPreparationButton').hidden, false);
-  assert.equal(element('prepareRoadButton').hidden, true);
-  vm.runInContext('preparingRoads = false; scheduleRoadRetryTick();', context);
-});
-
-test('canceled preparation offers continuation without a completion estimate', () => {
-  const { context, element } = rendererHarness();
-  vm.runInContext(`mergeRoadPreparation({ state: 'canceled', status: 'canceled',
-    stage: 'complete', routeCount: 169, targetRouteCount: 2000,
-    estimatedRemainingMs: null, resumeAvailable: true });
-    setControls();`, context);
-  assert.equal(element('prepareRoadButton').textContent, 'Continue route build');
-  assert.match(element('roadPreparationEta').textContent, /unavailable while the build is stopped/);
-  assert.match(element('preparationProgress').textContent, /saved locally/);
-});
-
-test('coverage refresh restores terminal recovery guidance after restart', async () => {
-  const { context, element } = rendererHarness();
-  context.window.deviceFarm.getRoadCoverage = async () => ({
-    packs: [], coverage: { status: 'not-ready' }, selectionValid: false,
-    preparationEnabled: true, localRouterReady: true,
-    preparationStatus: { state: 'blocked', status: 'search-stalled',
-      resumeAvailable: false, stage: 'complete', routeCount: 169,
-      targetRouteCount: 2000, attempts: 500, accepted: 0, rejected: 500 }
-  });
-  await vm.runInContext('refreshRoadCoverage()', context);
-  assert.equal(element('prepareRoadButton').textContent, 'Adjust road region');
-  assert.match(element('roadPreparationAdvice').textContent, /Change the base point or radius/);
-  assert.match(element('roadRouteCount').textContent, /^169 \/ 2,000$/);
-});
-
-function partialCoverage({ movingCapacity = 750, parkedCapacity = 2250, ready = true } = {}) {
+function fleetCoverage({ movingCapacity = 750, parkedCapacity = 2250, ready = true } = {}) {
   return {
-    packs: [{ regionId: 'default', digest: 'pack-a', routeCount: 500, integrity: 'verified' }],
+    packs: [{ regionId: 'default', digest: 'pack-a', routeCount: 32, integrity: 'verified' }],
     coverage: {
-      status: ready ? 'ready' : 'reduced-diversity', ready,
-      distinctRouteCount: 500, coveredZoneCount: 3, requiredZoneCount: 3,
-      requestedMoving: 750, requestedParked: 2250,
-      usableMovingCapacityEstimate: movingCapacity,
-      parkedPositionCapacity: parkedCapacity,
-      regions: [{ routeCount: 500, capacity: movingCapacity, requestedMoving: 750,
+      ready, distinctRouteCount: 32, requestedMoving: 750, requestedParked: 2250,
+      usableMovingCapacityEstimate: movingCapacity, parkedPositionCapacity: parkedCapacity,
+      regions: [{ routeCount: 32, capacity: movingCapacity, requestedMoving: 750,
         parkedPositionCapacity: parkedCapacity, requestedParked: 2250 }],
-      deficits: ready ? [] : ['default: needs more moving and parked positions']
+      deficits: ready ? [] : ['More distinct routes required']
     },
-    selectionValid: true, preparationEnabled: true, localRouterReady: true,
-    preparationStatus: { state: 'usable', status: 'usable', stage: 'complete',
-      routeCount: 500, savedRouteCount: 500, targetRouteCount: 2000,
-      resumeAvailable: true }
+    selectionValid: true, preparationEnabled: true,
+    preparationStatus: { state: 'usable', phase: 'complete', routeCount: 32, savedRouteCount: 32 }
   };
 }
 
-test('500-route pack can start when actual fleet capacity and diversity are ready', async () => {
-  const { context, element } = rendererHarness();
-  vm.runInContext("settings.road.selectedRoutePackDigests = ['pack-a']", context);
-  context.window.deviceFarm.getRoadCoverage = async () => partialCoverage();
+test('first fleet-check progress reports ETA and keeps Start locked until verified capacity is available', async (t) => {
+  const { context, api, element } = settingsHarness(t, { mode: 'real-road' });
+  let finish;
+  api.prepareRoadRoutes = () => new Promise((resolve) => { finish = resolve; });
+  const job = vm.runInContext('prepareRoadRoutes()', context);
+  api.progress({ phase: 'routing', routeCount: 6, targetRouteCount: 24, minimumUsableRouteCount: 12,
+    savedRouteCount: 4, attempts: 8, rejected: 2, estimatedRemainingMs: 30000 });
+  assert.equal(element('roadTargetProgress').hidden, false);
+  assert.equal(element('roadRouteBar').style.width, '50%');
+  assert.match(element('roadRoutePercent').textContent, /50%/);
+  assert.match(element('roadPreparationEta').textContent, /30 sec/);
+  assert.equal(element('roadSavedCount').textContent, '4');
+  assert.equal(element('roadSkippedCount').textContent, '2');
+  assert.equal(element('pauseRoadButton').disabled, true);
+  api.progress({ phase: 'saved', routeCount: 15, savedRouteCount: 15 });
+  assert.equal(element('roadRouteBar').style.width, '100%');
+  assert.equal(element('roadRouteCount').textContent, '15 verified');
+  assert.match(element('roadRoutePercent').textContent, /Additional routes/);
+  assert.equal(element('roadPreparationEta').hidden, true);
+  assert.equal(element('startButton').disabled, true);
+  finish({ status: 'incomplete', routeCount: 15, savedRouteCount: 15, packDigests: [] });
+  await job;
+  assert.equal(element('startButton').disabled, true);
+  assert.equal(element('prepareRoadButton').textContent, 'Continue preparation');
+});
+
+test('saved routes supporting the current fleet do not offer or start another preparation', async (t) => {
+  const { context, element, builds } = settingsHarness(t, { mode: 'real-road', selected: ['pack-a'] });
   await vm.runInContext('refreshRoadCoverage()', context);
   assert.equal(element('startButton').disabled, false);
   assert.equal(element('roadPreparationBadge').textContent, 'Ready to transmit');
-  assert.equal(element('prepareRoadButton').textContent, 'Add more routes (optional)');
-  assert.equal(element('roadRouteBar').style.width, '25%');
-  assert.match(element('roadFleetReadiness').textContent, /Ready for this fleet: 750 moving and 2,250 parked/);
-  let prepareOptions;
-  context.window.deviceFarm.prepareRoadRoutes = (options) => {
-    prepareOptions = options;
-    return new Promise(() => {});
-  };
-  vm.runInContext('prepareRoadRoutes()', context);
-  assert.equal(prepareOptions.stopAtUsableRouteCount, false);
+  assert.equal(element('prepareRoadButton').hidden, true);
+  assert.equal(element('roadTargetProgress').hidden, true);
+  assert.match(element('roadFleetReadiness').textContent, /750 moving and 2,250 parked/);
+  await element('prepareRoadButton').listeners.click();
+  await vm.runInContext('prepareRoadRoutes()', context);
+  assert.equal(builds.length, 0);
 });
 
-test('500 routes stay blocked when moving or parked capacity is short', async () => {
-  const { context, element } = rendererHarness();
-  vm.runInContext("settings.road.selectedRoutePackDigests = ['pack-a']", context);
-  context.window.deviceFarm.getRoadCoverage = async () =>
-    partialCoverage({ movingCapacity: 200, parkedCapacity: 800, ready: false });
+test('missing moving or parked capacity keeps transmission blocked', async (t) => {
+  const { context, element, api } = settingsHarness(t, { mode: 'real-road', selected: ['pack-a'] });
+  api.getRoadCoverage = async () => fleetCoverage({ movingCapacity: 200, parkedCapacity: 800, ready: false });
   await vm.runInContext('refreshRoadCoverage()', context);
   assert.equal(element('startButton').disabled, true);
   assert.equal(element('roadPreparationBadge').textContent, 'More coverage needed');
   assert.match(element('roadFleetReadiness').textContent, /200 \/ 750 moving and 800 \/ 2,250 parked/);
-  assert.match(element('roadStartHelpText').textContent, /Add routes or lower the device count/);
-  assert.equal(element('prepareRoadButton').textContent, 'Prepare routes for this fleet');
+  assert.match(element('roadStartHelpText').textContent, /Prepare routes or lower the device count/);
+  assert.equal(element('prepareRoadButton').hidden, false);
 });
 
-test('initial build requests the early-use milestone and exposes saved-route pause', () => {
-  const { context, element } = rendererHarness();
-  let prepareOptions;
-  context.window.deviceFarm.prepareRoadRoutes = (options) => {
-    prepareOptions = options;
-    return new Promise(() => {});
+test('Stop selects verified work and checks capacity before enabling transmission', async (t) => {
+  const { context, api, element } = settingsHarness(t, { mode: 'real-road' });
+  let finish;
+  api.prepareRoadRoutes = () => new Promise((resolve) => { finish = resolve; });
+  api.cancelPreparation = async (mode) => {
+    assert.equal(mode, 'stop');
+    finish({ status: 'stopped', routeCount: 32, savedRouteCount: 32, packDigests: ['pack-a'] });
   };
-  context.window.deviceFarm.cancelPreparation = async () => true;
-  vm.runInContext('prepareRoadRoutes()', context);
-  assert.equal(prepareOptions.stopAtUsableRouteCount, true);
-  assert.equal(element('useSavedRoutesButton').hidden, true);
-  vm.runInContext("mergeRoadPreparation({ stage: 'routes', routeCount: 120, savedRouteCount: 100 }); setControls();", context);
-  assert.equal(element('useSavedRoutesButton').hidden, false);
-  assert.match(element('roadFleetReadiness').textContent, /100 routes saved locally/);
-  element('useSavedRoutesButton').listeners.click();
-  assert.equal(element('useSavedRoutesButton').disabled, true);
-  assert.equal(vm.runInContext('useSavedRoutesAfterPause', context), true);
-});
-
-test('pause and check saves result, selects its pack, then enables transmission', async () => {
-  const { context, element } = rendererHarness();
-  let finishPreparation;
-  let selected;
-  context.window.deviceFarm.prepareRoadRoutes = () => new Promise((resolve) => {
-    finishPreparation = resolve;
-  });
-  context.window.deviceFarm.getSettings = async () => context.testSettings;
-  context.window.deviceFarm.selectRoutePack = async (digests, options) => {
-    selected = { digests, options };
-    return { ...context.testSettings, road: {
-      ...context.testSettings.road, selectedRoutePackDigests: digests
-    } };
-  };
-  context.window.deviceFarm.getRoadCoverage = async () => partialCoverage();
-  context.window.deviceFarm.cancelPreparation = async () => {
-    finishPreparation({ status: 'canceled', routeCount: 500, savedRouteCount: 500,
-      targetRouteCount: 2000, packDigests: ['pack-a'] });
-    return true;
-  };
-  const preparation = vm.runInContext('prepareRoadRoutes()', context);
-  vm.runInContext("mergeRoadPreparation({ stage: 'routes', routeCount: 500, savedRouteCount: 500 }); setControls();", context);
-  element('useSavedRoutesButton').listeners.click();
-  await preparation;
-  assert.deepEqual(Array.from(selected.digests), ['pack-a']);
-  assert.equal(selected.options.startFresh, false);
+  const job = vm.runInContext('prepareRoadRoutes()', context);
+  api.progress({ phase: 'routing', routeCount: 32, savedRouteCount: 32 });
+  await element('stopRoadButton').listeners.click();
+  await job;
+  assert.deepEqual((await api.getSettings()).road.selectedRoutePackDigests, ['pack-a']);
   assert.equal(element('startButton').disabled, false);
-  assert.match(element('toast').textContent, /Saved routes are ready/);
-  vm.runInContext('clearTimeout(toastTimer)', context);
+  assert.equal(element('roadPreparationBadge').textContent, 'Ready to transmit');
+});
+
+test('a previous pause can resume from stored routes, never from a stale transfer', async (t) => {
+  const { context, api, element } = settingsHarness(t, { mode: 'real-road' });
+  api.getRoadCoverage = async () => ({ preparationEnabled: true, selectionValid: false,
+    coverage: { ready: false }, preparationStatus: { state: 'paused', phase: 'download',
+      transfer: { bytes: 72, totalBytes: 90 }, savedRouteCount: 3 } });
+  await vm.runInContext('refreshRoadCoverage()', context);
+  assert.equal(element('roadPreparationBadge').textContent, 'Interrupted');
+  assert.equal(element('prepareRoadButton').textContent, 'Continue preparation');
+  assert.equal(element('roadStageProgress').hidden, true);
+  assert.equal(element('roadPreparationActions').hidden, true);
 });
 
 function settingsHarness(t, { mode = 'synthetic', selected = [] } = {}) {
@@ -227,7 +157,7 @@ function settingsHarness(t, { mode = 'synthetic', selected = [] } = {}) {
   current.road.radiusKm = 5;
   current.road.selectedRoutePackDigests = selected;
   vm.runInContext('applySettings(testSettings)', context);
-  t.after(() => vm.runInContext('clearTimeout(toastTimer); clearTimeout(roadCoverageTimer)', context));
+  t.after(() => vm.runInContext('clearTimeout(toastTimer); clearTimeout(roadCoverageTimer); clearTimeout(progressTimer)', context));
   context.window.confirm = () => true;
   api.saveSettings = async (next) => {
     saves.push(next);
@@ -236,10 +166,10 @@ function settingsHarness(t, { mode = 'synthetic', selected = [] } = {}) {
   };
   api.getSettings = async () => current;
   api.getRoadCoverage = async () => current.road.selectedRoutePackDigests.includes('pack-a')
-    ? partialCoverage() : { packs: [], coverage: { ready: false }, selectionValid: false, preparationEnabled: true };
+    ? fleetCoverage() : { packs: [], coverage: { ready: false }, selectionValid: false, preparationEnabled: true };
   api.prepareRoadRoutes = async (options) => {
     builds.push(options);
-    return { status: 'usable', routeCount: 500, savedRouteCount: 500, packDigests: ['pack-a'] };
+    return { status: 'usable', routeCount: 32, savedRouteCount: 32, packDigests: ['pack-a'] };
   };
   api.selectRoutePack = async (digests) => {
     current = { ...current, road: { ...current.road, selectedRoutePackDigests: digests } };
@@ -259,6 +189,7 @@ test('saving real roads prepares the confirmed area once and gates start until p
   element('latitudeInput').value = '19.076';
   element('longitudeInput').value = '72.8777';
   assert.match(element('roadSaveHint').textContent, /Overpass/);
+  assert.match(element('roadSaveHint').textContent, /base coordinates/);
   assert.equal(element('saveSettingsButton').textContent, 'Save and prepare roads');
   assert.equal(builds.length, 0);
   const prepare = api.prepareRoadRoutes;
@@ -277,10 +208,10 @@ test('saving real roads prepares the confirmed area once and gates start until p
   assert.equal(saves[0].baseLongitude, 72.8777);
   assert.match(element('roadRegionSummary').textContent, /19.076, 72.8777 · 5 km/);
   assert.equal(builds.length, 1);
-  assert.deepEqual({ ...builds[0] }, { source: 'local', targetRouteCount: 2000, stopAtUsableRouteCount: true });
+  assert.deepEqual({ ...builds[0] }, {});
   assert.equal(element('startButton').disabled, true);
   assert.equal(element('settingsButton').disabled, true);
-  vm.runInContext("mergeRoadPreparation({ stage: 'routes', routeCount: 12, minimumUsableRouteCount: 24 })", context);
+  api.progress({ phase: 'routing', routeCount: 12, minimumUsableRouteCount: 24 });
   assert.equal(element('roadTargetLabel').textContent, 'First fleet check');
   assert.equal(element('roadRouteBar').style.width, '50%');
   release();
@@ -310,7 +241,7 @@ test('first use on an older synthetic profile offers 5 km without overwriting a 
 test('synthetic startup, saves and declined road changes make no road requests', async (t) => {
   const { context, element, api, submit, selectRealRoads, builds, saves, loadInitialSettings } = settingsHarness(t);
   let checks = 0;
-  api.getRoadCoverage = async () => { checks += 1; return partialCoverage(); };
+  api.getRoadCoverage = async () => { checks += 1; return fleetCoverage(); };
   loadInitialSettings(context.testSettings);
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(element('appVersion').textContent, 'vtest');
@@ -341,27 +272,22 @@ test('ready cached roads skip preparation and a region change clears the previou
   assert.equal(element('startButton').disabled, false);
 });
 
-test('failed compact preparation stays blocked and a full regional build requires an explicit choice', async (t) => {
+test('failed requests stay blocked and retry uses only saved area and fleet settings', async (t) => {
   const { element, api, submit, builds } = settingsHarness(t, { mode: 'real-road' });
   const prepare = api.prepareRoadRoutes;
   api.prepareRoadRoutes = async (input) => {
-    if (input.preferRegional) return prepare(input);
     builds.push(input);
-    throw new Error('Compact download timed out');
+    throw new Error('Road request timed out');
   };
+  element('roadRadiusInput').value = '150';
   await submit();
   assert.equal(builds.length, 1);
   assert.equal(element('startButton').disabled, true);
-  assert.equal(element('prepareRoadButton').textContent, 'Retry route build');
+  assert.equal(element('prepareRoadButton').textContent, 'Retry preparation');
   assert.match(element('roadPreparationAdvice').textContent, /timed out/);
-  element('settingsButton').listeners.click();
-  assert.equal(element('roadRegionalOption').hidden, false);
-  element('roadRegionalInput').checked = true;
-  element('roadRegionalInput').listeners.change();
-  await submit();
-  assert.equal(builds.length, 2);
-  assert.equal(builds[1].preferRegional, true);
-  assert.equal(element('roadRegionalInput').checked, false);
+  api.prepareRoadRoutes = prepare;
+  await element('prepareRoadButton').listeners.click();
+  assert.deepEqual(builds.map((input) => ({ ...input })), [{}, {}]);
   assert.equal(element('startButton').disabled, false);
 });
 
@@ -372,7 +298,7 @@ test('a delayed capacity response cannot unlock a changed fleet or bypass a fail
   const pending = vm.runInContext('refreshRoadCoverage()', context);
   element('deviceCount').value = '4000';
   element('deviceCount').listeners.input();
-  complete(partialCoverage());
+  complete(fleetCoverage());
   await pending;
   assert.equal(element('startButton').disabled, true);
   api.getRoadCoverage = async () => { throw new Error('Inventory unavailable'); };
@@ -380,7 +306,7 @@ test('a delayed capacity response cannot unlock a changed fleet or bypass a fail
   assert.equal(element('startButton').disabled, true);
   assert.equal(element('prepareRoadButton').textContent, 'Retry road check');
   element('deviceCount').value = '3000';
-  api.getRoadCoverage = async () => partialCoverage();
+  api.getRoadCoverage = async () => fleetCoverage();
   await element('prepareRoadButton').listeners.click();
   assert.equal(element('startButton').disabled, false);
 });
@@ -391,7 +317,7 @@ test('real-road Start uses the selection returned from the save and releases con
   let checked = false;
   api.getRoadCoverage = async () => {
     checked = true;
-    return partialCoverage();
+    return fleetCoverage();
   };
   api.saveSettings = async (input) => ({
     ...input, road: { ...input.road, selectedRoutePackDigests: ['restored'] }
@@ -415,7 +341,7 @@ test('a restored selection with insufficient capacity never reaches transmission
   api.saveSettings = async (input) => ({
     ...input, road: { ...input.road, selectedRoutePackDigests: ['smaller'] }
   });
-  api.getRoadCoverage = async () => partialCoverage({ movingCapacity: 100, ready: false });
+  api.getRoadCoverage = async () => fleetCoverage({ movingCapacity: 100, ready: false });
   let called = false;
   api.start = async () => { called = true; };
   await element('startButton').listeners.click();
@@ -439,22 +365,11 @@ test('invalid saves leave settings editable and a corrected submission can start
   assert.equal(element('startButton').disabled, false);
 });
 
-test('optional route mix requires regional trips only when at least one radius exceeds 10 km', () => {
-  const { context, element } = rendererHarness();
-  vm.runInContext(`settings.road.radiusKm = 10;
-    mergeRoadPreparation({ composition: { cityRoutes: 2, regionalRoutes: 0, intercityRoutes: 0 } });`, context);
-  assert.equal(element('roadPreparationMix').textContent, 'Optional library mix · City 2/800');
-  vm.runInContext(`settings.road.regionMode = 'multi';
-    settings.road.regions = [{radiusKm: 5}, {radiusKm: 15}]; renderRoadPreparation();`, context);
-  assert.match(element('roadPreparationMix').textContent, /regional 0\/300/);
-  assert.doesNotMatch(element('roadPreparationMix').textContent, /Intercity/);
-});
-
 test('the transfer panel labels estimates, hides stale speed and supports pause, resume and stop', async (t) => {
   const { context, element, api } = settingsHarness(t, { mode: 'real-road' });
   let finish;
   const event = { state: 'running', stage: 'download', phase: 'download', canPause: true,
-    elapsedMs: 12000, preferRegional: true, transfer: { bytes: 2500, totalBytes: 10000,
+    elapsedMs: 12000, transfer: { bytes: 2500, totalBytes: 10000,
       bytesPerSecond: 250, etaMs: 30000, resumable: true } };
   api.prepareRoadRoutes = () => new Promise((resolve) => { finish = resolve; });
   api.pausePreparation = async () => api.progress({ ...event, state: 'paused' });
@@ -463,8 +378,16 @@ test('the transfer panel labels estimates, hides stale speed and supports pause,
     assert.equal(mode, 'stop');
     finish({ status: 'stopped', packDigests: [] });
   };
-  const job = vm.runInContext('prepareRoadRoutes({ preferRegional: true })', context);
+  const job = vm.runInContext('prepareRoadRoutes()', context);
+  api.progress({ phase: 'cache' });
+  assert.match(element('preparationProgress').textContent, /Checking saved routes/);
+  api.progress({ phase: 'request' });
+  assert.match(element('preparationProgress').textContent, /Requesting nearby driving roads/);
+  api.progress({ phase: 'download', canPause: false, transfer: { bytes: 0, estimatedTotalBytes: 10000 } });
+  assert.equal(element('pauseRoadButton').disabled, true);
+  assert.match(element('transferHelp').textContent, /once the server responds/);
   api.progress(event);
+  assert.equal(element('pauseRoadButton').disabled, false);
   assert.equal(element('roadStageProgressValue').textContent, '25%');
   assert.equal(element('roadStageBar').style.width, '25%');
   assert.equal(element('downloadElapsed').textContent, '00:00:12');
@@ -481,18 +404,17 @@ test('the transfer panel labels estimates, hides stale speed and supports pause,
   assert.equal(element('downloadSpeed').textContent, '—');
   await element('stopRoadButton').listeners.click();
   await job;
-  assert.equal(element('prepareRoadButton').textContent, 'Resume preparation');
-  assert.equal(element('roadStageProgress').hidden, false);
-  assert.match(element('preparationProgress').textContent, /partial map is saved/);
+  assert.equal(element('prepareRoadButton').textContent, 'Prepare routes for this fleet');
+  assert.equal(element('roadStageProgress').hidden, true);
+  assert.match(element('preparationProgress').textContent, /Stopped before any routes/);
   let options;
   api.prepareRoadRoutes = async (value) => {
     options = value;
-    return { status: 'canceled', resumeAvailable: false };
+    return { status: 'canceled' };
   };
   await element('prepareRoadButton').listeners.click();
-  assert.equal(options.preferRegional, true);
-  assert.equal(options.stopAtUsableRouteCount, true);
-  assert.equal(element('prepareRoadButton').textContent, 'Start preparation');
+  assert.deepEqual({ ...options }, {});
+  assert.equal(element('prepareRoadButton').textContent, 'Prepare routes for this fleet');
 });
 
 test('an unknown or exceeded size never invents 100% and Cancel preserves the selected pack', async (t) => {
@@ -533,7 +455,7 @@ test('storage is on demand in synthetic mode, honors Keep data and stays locked 
   let clears = 0;
   api.getRoadStorage = async () => { reads++; return sampleRoadStorage(); };
   api.clearRoadStorage = async (scope) => {
-    assert.equal(scope, 'downloads');
+    assert.equal(scope, 'maps');
     clears++;
     return { canceled: true, storage: sampleRoadStorage() };
   };
@@ -543,13 +465,13 @@ test('storage is on demand in synthetic mode, honors Keep data and stays locked 
   assert.equal(element('roadStorageDialog').open, true);
   assert.equal(element('storageUsed').textContent, '10.0 KB');
   assert.equal(element('storageFree').textContent, '1.00 GB free on disk');
-  assert.equal(element('clearDownloadsButton').disabled, false);
-  await element('clearDownloadsButton').listeners.click();
+  assert.equal(element('clearLegacyButton').disabled, false);
+  await element('clearLegacyButton').listeners.click();
   assert.match(element('storageFeedback').textContent, /kept/);
   for (const active of ['running', 'preparingRoads']) {
     vm.runInContext(`${active} = true; setControls()`, context);
     assert.equal(element('clearAllRoadsButton').disabled, true);
-    await element('clearDownloadsButton').listeners.click();
+    await element('clearLegacyButton').listeners.click();
     assert.equal(clears, 1);
     vm.runInContext(`${active} = false; setControls()`, context);
   }
@@ -576,5 +498,71 @@ test('clear all refreshes readiness, preserves unsaved input and never triggers 
   assert.equal(element('clearAllRoadsButton').disabled, true);
   assert.equal(element('startButton').disabled, true);
   assert.equal(element('roadRadiusInput').value, '37');
+  assert.equal(builds.length, 0);
+});
+
+test('legacy cleanup appears only for older data and preserves ready routes and positions', async (t) => {
+  const { context, api, element, builds } = settingsHarness(t, { mode: 'real-road', selected: ['pack-a'] });
+  const inventory = sampleRoadStorage();
+  inventory.areas.push({ centerLatitude: 0, centerLongitude: 0, routeCount: 0, graphReady: true });
+  api.getRoadStorage = async () => inventory;
+  await vm.runInContext('refreshRoadCoverage()', context);
+  await element('manageRoadStorageButton').listeners.click();
+  assert.equal(element('legacyStorageOption').hidden, false);
+  assert.equal(element('storageAreas').children.length, 1);
+  assert.equal(element('storageDialogCategories').children.length, 3);
+  assert.equal(element('storageDialogCategories').children[2].children[1], 'Legacy files');
+  assert.equal(element('storageDialogCategories').children[2].children[2].textContent, '8.0 KB');
+  api.clearRoadStorage = async (scope) => {
+    assert.equal(scope, 'maps');
+    return { settings: await api.getSettings(), storage: { ...inventory, bytes: 2048, files: 2,
+      downloads: { bytes: 0, files: 0 }, maps: { bytes: 0, files: 0 } } };
+  };
+  await element('clearLegacyButton').listeners.click();
+  assert.equal(element('legacyStorageOption').hidden, true);
+  assert.equal(element('clearLegacyButton').disabled, true);
+  assert.equal(element('storageCategories').children.length, 2);
+  assert.equal(element('storageUsed').textContent, '2.0 KB');
+  assert.equal(element('startButton').disabled, false);
+  assert.equal(builds.length, 0);
+});
+
+test('manual recovery offers only compatible versions, requires confirmation and rechecks coverage', async (t) => {
+  const { context, api, element, builds } = settingsHarness(t, { mode: 'real-road', selected: ['pack-a'] });
+  const region = { id: 'default', centerLatitude: 28.6139, centerLongitude: 77.209, radiusKm: 5, fleetWeight: 1 };
+  context.testSettings.road.regions = [region];
+  const version = { integrity: 'manifest-verified', routeCount: 40, region };
+  let selection;
+  let checks = 0;
+  api.getRoadStorage = async () => sampleRoadStorage();
+  api.getRoadCoverage = async () => {
+    checks += 1;
+    return { ...fleetCoverage(), packs: [
+      { ...version, digest: 'pack-a' }, { ...version, digest: 'pack-b' },
+      { ...version, digest: 'wrong-area', region: { ...region, centerLatitude: 30 } },
+      { ...version, digest: 'other-radius', region: { ...region, radiusKm: 50 } },
+      { ...version, digest: 'broken', integrity: 'corrupt' }
+    ] };
+  };
+  const select = api.selectRoutePack;
+  api.selectRoutePack = async (digests, options) => {
+    selection = { digests: Array.from(digests), startFresh: options.startFresh };
+    return select(digests);
+  };
+  await vm.runInContext('refreshRoadCoverage()', context);
+  await element('manageRoadStorageButton').listeners.click();
+  assert.equal(element('routeHistory').hidden, false);
+  const choices = element('savedRouteChoices').children[0].children[0];
+  assert.deepEqual(choices.children.map((option) => option.value), ['pack-a', 'pack-b']);
+  choices.value = 'pack-b';
+  choices.listeners.change();
+  context.window.confirm = () => false;
+  await element('restoreRoadRoutesButton').listeners.click();
+  assert.equal(selection, undefined);
+  context.window.confirm = () => true;
+  await element('restoreRoadRoutesButton').listeners.click();
+  assert.deepEqual(selection, { digests: ['pack-b'], startFresh: true });
+  assert.equal(checks, 2);
+  assert.equal(element('startButton').disabled, false);
   assert.equal(builds.length, 0);
 });

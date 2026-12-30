@@ -44,7 +44,7 @@ This estimate excludes initial packets, reconnects and server replies. Timers ca
 
 ### Can simulated vehicles follow real roads?
 
-On Windows x64, choose **Settings → Real roads data**, enter the base coordinates and try a **5 km** radius. Choose **Save and prepare roads**. The app automatically downloads nearby OpenStreetMap roads if needed and builds routes for your fleet. When the app shows **Ready to transmit**, start transmission and follow the vehicles on your tracking platform. Later runs reuse local routes. See [real-road setup and coverage limits](docs/ROAD-MODE.md). Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
+Choose **Settings → Real roads data**, enter the base coordinates and try a **5 km** radius. Choose **Save and prepare roads**. The app requests just the driving roads needed to prepare loops in your chosen area. It keeps verified routes and discards the road service response. When the app shows **Ready to transmit**, start transmission and follow the vehicles on your tracking platform. Later runs reuse local routes. See [real-road setup and coverage limits](docs/ROAD-MODE.md). Map data © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright).
 
 ## Take the same fleet into a customer demo
 

@@ -350,6 +350,9 @@ function anchorsFromRoutes(routes) {
 }
 
 function derivedParkedAnchorIndices(route) {
+  // Sampled loops explicitly mark local street anchors. Deriving additional
+  // ones from distance alone could put a parked vehicle on a through road.
+  if (route.provider === 'osm-driving-loops') return [];
   if (!PARKED_ROUTE_FAMILIES.has(route.family) ||
       !Array.isArray(route.cumulativeMeters)) return [];
   const indices = [];
@@ -468,14 +471,20 @@ function reserveParkedPosition(point, used) {
 
 function takeParkedPosition(anchor, used) {
   const route = anchor.state?.route || anchor.route;
-  const maximumOrdinal = Math.ceil(PARKED_ANCHOR_RADIUS_METERS /
-    PARKED_SLOT_SPACING_METERS) * 2;
+  // A sampled anchor marks the beginning of an eligible street segment.
+  // Keep its offsets inside that edge, even when the next turn is very close.
+  const sampled = route.provider === 'osm-driving-loops';
+  const maximumOrdinal = sampled
+    ? Math.min(Math.floor(PARKED_ANCHOR_RADIUS_METERS / PARKED_SLOT_SPACING_METERS),
+      Math.ceil((route.cumulativeMeters[anchor.pointIndex + 1] - anchor.cursorMeters) /
+        PARKED_SLOT_SPACING_METERS) - 1)
+    : Math.ceil(PARKED_ANCHOR_RADIUS_METERS / PARKED_SLOT_SPACING_METERS) * 2;
   while (anchor.nextCandidateOrdinal <= maximumOrdinal) {
     const ordinal = anchor.nextCandidateOrdinal++;
-    const displacement = Math.ceil(ordinal / 2) * PARKED_SLOT_SPACING_METERS *
-      (ordinal % 2 === 1 ? 1 : -1);
+    const displacement = sampled ? ordinal * PARKED_SLOT_SPACING_METERS
+      : Math.ceil(ordinal / 2) * PARKED_SLOT_SPACING_METERS * (ordinal % 2 === 1 ? 1 : -1);
     let cursorMeters = anchor.cursorMeters + displacement;
-    if (route.closedLoop) {
+    if (route.closedLoop && !sampled) {
       cursorMeters = ((cursorMeters % route.lengthMeters) + route.lengthMeters) % route.lengthMeters;
     } else if (cursorMeters < 0 || cursorMeters > route.lengthMeters) {
       continue;
@@ -504,7 +513,7 @@ function countUniqueParkedPositionCapacity(routes, requestedCount) {
     ])) {
       const cursorMeters = route.cumulativeMeters[pointIndex];
       if (!Number.isFinite(cursorMeters)) continue;
-      heap.push({ route, cursorMeters, nextCandidateOrdinal: 0,
+      heap.push({ route, pointIndex, cursorMeters, nextCandidateOrdinal: 0,
         occupancy: 0, tie: tie++ });
     }
   }

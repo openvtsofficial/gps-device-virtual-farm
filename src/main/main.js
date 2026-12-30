@@ -2,7 +2,6 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
 const {
   app,
   BrowserWindow,
@@ -16,19 +15,13 @@ const { publicSettings, validateConfig } = require('../simulator/config');
 const { manifestAsCsv, manifestAsJson } = require('../simulator/imei');
 const { movingDeviceCount } = require('../simulator/imei');
 const { RoutePackStore, MAX_ACTIVE_ROUTE_POINTS } = require('../road/route-pack-store');
-const { ProviderBudget } = require('../road/provider-budget');
-const { PublicValhallaProvider } = require('../road/public-valhalla-provider');
-const { BundledValhallaProvider } = require('../road/bundled-valhalla-provider');
-const { BundledGraphManager } = require('../road/bundled-graph-manager');
-const { RoutePreparationCoordinator } = require('../road/route-preparation-coordinator');
+const { RoadPreparationJob } = require('./road-preparation-job');
 const { evaluateCoverage } = require('../road/route-capacity');
 const { sameRegion } = require('../road/region-planner');
 const { FileLogger } = require('./file-logger');
 const { SettingsStore, pickSettings } = require('./settings-store');
 const { SimulatorController } = require('./simulator-controller');
-const { resolveRoadPreparationSource } = require('./road-preparation-source');
 const { RoadPreparationStatusStore, preparationScope } = require('./road-preparation-status-store');
-const { RoadPreparationProgress } = require('./road-preparation-progress');
 const { inspectRoadStorage, clearRoadStorage } = require('./road-storage');
 const { configureChromiumStorage } = require('./chromium-storage');
 
@@ -37,37 +30,12 @@ let settingsStore = null;
 let fileLogger = null;
 let simulator = null;
 let routePackStore = null;
-let routeCoordinator = null;
 let preparationStatusStore = null;
-let localRouteProvider = null;
-let graphManager = null;
-let localRouterHealth = { checkedAt: 0, value: { ready: false } };
 let preparationController = null;
-let preparationProgress = null;
-function abortPreparation(mode) {
-  preparationController?.abort(Object.assign(new Error(mode === 'stop'
-    ? 'Road preparation stopped' : 'Road preparation canceled'), {
-    name: 'AbortError', code: mode === 'stop' ? 'ROAD_STOPPED' : 'ROAD_CANCELED'
-  }));
-}
 let preparationPromise = null;
 let simulatorStartPending = false;
 let roadPackSelectionPending = false;
 let shutdownInProgress = false;
-
-function publicRoutePreparationEnabled() {
-  return process.env.GPS_FARM_ENABLE_PUBLIC_ROUTES === '1';
-}
-
-async function checkLocalRouter({ fresh = false } = {}) {
-  if (!localRouteProvider) return { ready: false };
-  if (!fresh && Date.now() - localRouterHealth.checkedAt < 10_000) return localRouterHealth.value;
-  let value;
-  try { value = await localRouteProvider.health(); }
-  catch (error) { value = { ready: false, reason: error.message }; }
-  localRouterHealth = { checkedAt: Date.now(), value };
-  return value;
-}
 
 // The interface is English-only; forcing one locale keeps portable builds minimal.
 app.commandLine.appendSwitch('lang', 'en-US');
@@ -265,10 +233,6 @@ function registerIpc() {
       coverage.status = 'insufficient-coverage';
       coverage.deficits.push(...loadErrors);
     }
-    graphManager.setRegions(config.road.regions);
-    const localHealth = await checkLocalRouter({ fresh: true });
-    const localReady = localHealth.ready === true;
-    const bundledAvailable = await graphManager.runtimeAvailable();
     return {
       packs,
       coverage,
@@ -276,13 +240,8 @@ function registerIpc() {
       selectionValid: config.road.selectedRoutePackDigests.length === config.road.regions.length &&
         selected.length === config.road.regions.length &&
         new Set(selectedRegionIds).size === selected.length && loadErrors.length === 0,
-      localRouterReady: localReady,
-      preparationEnabled: bundledAvailable,
-      preparationMessage: localReady
-        ? 'The road map is cached. The app verifies routes for this fleet locally. © OpenStreetMap contributors.'
-        : bundledAvailable
-          ? 'The first build downloads nearby OpenStreetMap roads or a larger regional map. Later builds reuse the local map. © OpenStreetMap contributors.'
-          : 'Building road maps requires Windows x64 with the bundled road engine. Verified local routes can still be used.'
+      preparationEnabled: true,
+      preparationMessage: 'Verified routes work offline. Preparation requests driving roads only for uncovered areas. © OpenStreetMap contributors.'
     };
   });
 
@@ -329,10 +288,10 @@ function registerIpc() {
       const [label, size, detail] = {
         downloads: ['Clear downloads', inventory.downloads.bytes,
           'Removes source files and unfinished downloads. Built maps, verified routes and vehicle positions stay on this computer.'],
-        maps: ['Clear maps', inventory.maps.bytes + inventory.downloads.bytes,
-          'Removes downloads and built maps. Verified routes and vehicle positions stay available. Expanding routes may require a new download.'],
+        maps: ['Clear legacy data', inventory.maps.bytes + inventory.downloads.bytes,
+          'Removes only old regional downloads and routing files. Verified routes and vehicle positions stay available.'],
         all: ['Clear all road data', inventory.bytes,
-          'Removes every offline map, saved route and vehicle position for real roads. You will need to prepare roads again. Simulator settings are kept.']
+          'Removes saved routes, vehicle positions and legacy road files. You will need to prepare roads again. Simulator settings are kept.']
       }[scope];
       const { response } = await dialog.showMessageBox(mainWindow, {
         type: 'warning', buttons: ['Keep data', label], defaultId: 0, cancelId: 0,
@@ -340,7 +299,6 @@ function registerIpc() {
         detail: detail + '\n\n' + size.toLocaleString() + ' bytes will be removed. This cannot be undone.'
       });
       if (response !== 1 || shutdownInProgress) return { canceled: true, storage: inventory };
-      localRouterHealth.checkedAt = 0;
       let storage = await clearRoadStorage(directory, scope);
       if (scope === 'all') {
         const { road } = settingsStore.get();
@@ -354,99 +312,41 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('road:prepare', async (event, input = {}) => {
+  ipcMain.handle('road:prepare', async (event) => {
     assertTrusted(event);
-    if (simulator.worker || simulatorStartPending || preparationController || roadPackSelectionPending) {
+    if (simulator.worker || simulatorStartPending || preparationController ||
+        roadPackSelectionPending || shutdownInProgress) {
       throw new Error('Route preparation needs an idle simulator and route selection');
     }
     const config = createRuntimeConfig({});
     if (config.movementMode !== 'real-road') throw new Error('Save Real roads data settings first');
-    preparationController = new AbortController();
-    preparationPromise = (async () => {
-      const progress = new RoadPreparationProgress({
-        signal: preparationController.signal,
-        preferRegional: input.preferRegional === true,
-        stopAtUsableRouteCount: input.stopAtUsableRouteCount === true,
-        store: preparationStatusStore,
-        scope: preparationScope(config, input.targetRouteCount ?? 2000),
-        targetRouteCount: input.targetRouteCount ?? 2000,
-        attemptBudget: input.maxRequests ?? 4000,
-        emit: (event) => emitToRenderer('road:preparation-progress', event),
-        onPersistenceError: (error) => log({ timestamp: new Date().toISOString(),
-          level: 'warn', source: 'Road preparation',
-          message: 'Preparation progress could not be saved',
-          details: { error: error.message } })
-      });
-      try {
-        preparationProgress = progress;
-        await progress.start();
-        graphManager.setRegions(config.road.regions);
-        if (input.source === 'local') {
-          await graphManager.ensureGraphs(config.road.regions, {
-            signal: preparationController.signal,
-            waitWhilePaused: () => progress.waitWhilePaused(),
-            preferRegional: input.preferRegional === true,
-            onProgress: (event) => progress.update(event)
-          });
-          localRouterHealth.checkedAt = 0;
-          await localRouteProvider.startSession({ signal: preparationController.signal });
-        }
-        const source = resolveRoadPreparationSource({ input,
-          localHealth: await checkLocalRouter({ fresh: true }),
-          localProvider: localRouteProvider,
-          publicProvider: routeCoordinator.provider,
-          publicEnabled: publicRoutePreparationEnabled() });
-        const requestedMoving = movingDeviceCount(config.deviceCount, config.movingPercent);
-        const result = await routeCoordinator.prepare({
-          regions: config.road.regions,
-          seed: config.scenarioSeed,
-          ...source,
-          stopAtUsableRouteCount: input.stopAtUsableRouteCount === true,
-          requestedMoving,
-          requestedParked: config.deviceCount - requestedMoving,
-          requireContinuousMotion: config.road.requireEnterpriseDiversityGate,
-          actionId: randomUUID(),
-          signal: preparationController.signal,
-          waitWhilePaused: () => progress.waitWhilePaused(),
-          onProgress: (event) => progress.update(event)
-        });
-        if (result.status === 'canceled') {
-          const stopped = preparationController.signal.reason?.code === 'ROAD_STOPPED';
-          result.status = stopped ? 'stopped' : 'canceled';
-          result.resumeAvailable = stopped;
-        }
-        await progress.finish(result);
-        return result;
-      } catch (error) {
-        await progress.fail(error, preparationController.signal.aborted || error.name === 'AbortError');
-        if (preparationController.signal.aborted) return { ...progress.status, packDigests: [] };
-        throw error;
-      } finally {
-        if (input.source === 'local') await localRouteProvider.stopSession();
-      }
-    })();
+    preparationController = new RoadPreparationJob({
+      rootDir: routePackStore.rootDir, config,
+      onProgress: event => emitToRenderer('road:preparation-progress', event),
+      onWarning: message => log({ timestamp: new Date().toISOString(), level: 'warn',
+        source: 'Road preparation', message: 'Could not save progress', details: { error: message } })
+    });
+    preparationPromise = preparationController.done;
     try {
       return await preparationPromise;
     } finally {
       preparationController = null;
-      preparationProgress = null;
       preparationPromise = null;
     }
   });
 
   ipcMain.handle('road:pause-preparation', (event) => {
     assertTrusted(event);
-    return preparationProgress?.setPaused(true) ?? false;
+    return preparationController?.control('pause') ?? false;
   });
   ipcMain.handle('road:resume-preparation', (event) => {
     assertTrusted(event);
-    return preparationProgress?.setPaused(false) ?? false;
+    return preparationController?.control('resume') ?? false;
   });
   ipcMain.handle('road:cancel-preparation', (event, mode = 'cancel') => {
     assertTrusted(event);
     if (!['stop', 'cancel'].includes(mode)) throw new Error('Invalid preparation action');
-    abortPreparation(mode);
-    return true;
+    return preparationController?.control(mode) ?? false;
   });
 
   ipcMain.handle('simulator:stop', async (event) => {
@@ -575,25 +475,6 @@ app.whenReady().then(async () => {
   const userDataDirectory = app.getPath('userData');
   routePackStore = new RoutePackStore(path.join(userDataDirectory, 'road-routes'));
   preparationStatusStore = new RoadPreparationStatusStore(routePackStore.rootDir);
-  const providerBudget = new ProviderBudget({ stateFile: path.join(userDataDirectory,
-    'road-routes', 'provider-state.json') });
-  const provider = new PublicValhallaProvider({ budget: providerBudget,
-    enabled: publicRoutePreparationEnabled(),
-    appVersion: app.getVersion() });
-  const runtimeDir = app.isPackaged
-    ? path.join(process.resourcesPath, 'road-engine')
-    : path.join(__dirname, '..', '..', 'vendor', 'valhalla', 'runtime');
-  const clipperDir = app.isPackaged
-    ? path.join(process.resourcesPath, 'road-clipper', 'runtime')
-    : path.join(__dirname, '..', '..', 'vendor', 'osmium', 'runtime');
-  graphManager = new BundledGraphManager({
-    rootDir: path.join(userDataDirectory, 'road-engine'), runtimeDir, clipperDir
-  });
-  localRouteProvider = new BundledValhallaProvider({
-    resolveGraph: (regionId, options) => graphManager.resolveGraph(regionId, options),
-    readHealth: (options) => graphManager.readHealth(options)
-  });
-  routeCoordinator = new RoutePreparationCoordinator({ store: routePackStore, provider });
   settingsStore = new SettingsStore(userDataDirectory);
   fileLogger = new FileLogger(userDataDirectory);
   await Promise.all([settingsStore.load(), fileLogger.init()]);
@@ -628,7 +509,7 @@ app.on('before-quit', (event) => {
   if (shutdownInProgress) return;
   event.preventDefault();
   shutdownInProgress = true;
-  abortPreparation('stop');
+  preparationController?.control('stop');
   Promise.allSettled([
     Promise.resolve(simulator?.worker ? simulator.stop() : null),
     Promise.resolve(preparationPromise)

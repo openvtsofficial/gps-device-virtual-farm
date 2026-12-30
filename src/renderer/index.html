@@ -53,25 +53,24 @@
             </div>
             <span id="roadPreparationBadge" class="road-preparation-badge" role="status">Not started</span>
           </div>
-          <ol class="road-preparation-steps" aria-label="Preparation stages">
-            <li id="roadMapStep">Download map</li>
-            <li id="roadGraphStep">Build road graph</li>
+          <ol id="roadSteps" class="road-preparation-steps" aria-label="Preparation stages" hidden>
+            <li id="roadDownloadStep">Get driving roads</li>
             <li id="roadRoutesStep">Verify routes</li>
           </ol>
-          <p id="preparationProgress" class="road-preparation-detail" role="status" aria-live="polite">Choose a region, then build its local road library.</p>
+          <p id="preparationProgress" class="road-preparation-detail" role="status" aria-live="polite">Checking saved routes…</p>
           <div id="roadStageProgress" class="road-stage-progress" hidden>
-            <div class="road-progress-label"><span id="roadStageProgressLabel">Downloading map</span><strong id="roadStageProgressValue"></strong></div>
+            <div class="road-progress-label"><span id="roadStageProgressLabel">Downloading roads</span><strong id="roadStageProgressValue"></strong></div>
             <div id="roadStageTrack" class="road-progress-track" role="progressbar" aria-label="Current preparation stage"><span id="roadStageBar"></span></div>
           </div>
-          <div id="roadTargetProgress" class="road-target-progress">
-            <div class="road-progress-label"><strong id="roadTargetLabel">Optional library goal</strong><strong id="roadRouteCount">0 / 2,000</strong></div>
-            <div id="roadRouteTrack" class="road-progress-track" role="progressbar" aria-label="Verified routes" aria-valuemin="0" aria-valuemax="2000" aria-valuenow="0"><span id="roadRouteBar"></span></div>
-            <span id="roadRoutePercent" class="road-route-percent">0% of optional goal</span>
+          <div id="roadTargetProgress" class="road-target-progress" hidden>
+            <div class="road-progress-label"><strong id="roadTargetLabel">First fleet check</strong><strong id="roadRouteCount"></strong></div>
+            <div id="roadRouteTrack" class="road-progress-track" role="progressbar" aria-label="Verified routes" aria-valuemin="0"><span id="roadRouteBar"></span></div>
+            <span id="roadRoutePercent" class="road-route-percent"></span>
           </div>
           <div id="transferStats" class="transfer-stats" hidden>
             <span id="downloadSpeedGroup">Speed <strong id="downloadSpeed"></strong></span>
             <span>Elapsed <strong id="downloadElapsed"></strong></span>
-            <span id="downloadEtaGroup">File ETA <strong id="downloadEta"></strong></span>
+            <span id="downloadEtaGroup">Remaining <strong id="downloadEta"></strong></span>
           </div>
           <p id="roadPreparationEta" class="road-preparation-eta"></p>
           <p id="roadFleetReadiness" class="road-fleet-readiness" role="status"></p>
@@ -83,7 +82,6 @@
           <div class="road-preparation-actions" id="roadPreparationActions" hidden>
             <button id="pauseRoadButton" class="secondary-button" type="button">Pause</button>
             <button id="stopRoadButton" class="secondary-button" type="button">Stop</button>
-            <button id="useSavedRoutesButton" class="secondary-button" type="button" hidden>Stop &amp; check routes</button>
             <button id="cancelPreparationButton" class="secondary-button" type="button">Cancel</button>
           </div>
           <p id="transferHelp" class="transfer-help" hidden></p>
@@ -91,13 +89,10 @@
           <details id="routeDetails" class="route-details">
             <summary>Preparation details</summary>
             <div class="road-preparation-metrics">
-              <div><span>Attempts this run</span><strong id="roadAttemptCount">0</strong></div>
-              <div><span>Verified this run</span><strong id="roadAcceptedCount">0</strong></div>
-              <div><span>Skipped this run</span><strong id="roadSkippedCount">0</strong></div>
+              <div><span>Road requests</span><strong id="roadAttemptCount">0</strong></div>
+              <div><span>Skipped routes</span><strong id="roadSkippedCount">0</strong></div>
+              <div><span>Saved routes</span><strong id="roadSavedCount">0</strong></div>
             </div>
-            <p id="roadPreparationSearch" class="road-preparation-search" hidden></p>
-            <p id="roadPreparationMix" class="road-preparation-mix" hidden></p>
-            <p id="roadPreparationSavedNote" class="transfer-help"></p>
           </details>
         </div>
         <aside class="road-storage" aria-labelledby="storageTitle">
@@ -174,7 +169,7 @@
             </button>
           </div>
           <div id="roadStartHelp" class="road-start-help" hidden>
-            <span id="roadStartHelpText">Choose a verified route pack to start real-road transmission.</span>
+            <span id="roadStartHelpText">Prepare routes for this fleet before starting transmission.</span>
             <button id="openRoadSetupButton" class="text-button" type="button">Open road settings</button>
           </div>
 
@@ -284,17 +279,19 @@
       <div id="storageDialogCategories" class="storage-categories"></div>
       <h3 id="storageAreasLabel">Saved areas</h3>
       <ul id="storageAreas" aria-labelledby="storageAreasLabel"></ul>
+      <details id="routeHistory" class="route-details" hidden>
+        <summary>Restore saved routes</summary>
+        <p class="transfer-help">Choose a saved version for each configured area. Switching routes starts fresh vehicle positions.</p>
+        <div id="savedRouteChoices"></div>
+        <button id="restoreRoadRoutesButton" class="secondary-button" type="button" disabled>Use selected routes</button>
+      </details>
       <h3>Clear data for all areas</h3>
-      <div class="storage-option">
-        <div><strong>Downloads only</strong><p>Keep built maps, routes and positions.</p></div>
-        <button id="clearDownloadsButton" class="secondary-button" type="button" disabled>Clear downloads</button>
+      <div id="legacyStorageOption" class="storage-option" hidden>
+        <div><strong>Legacy files</strong><p>Remove unused data from older versions. Keep routes and vehicle positions.</p></div>
+        <button id="clearLegacyButton" class="secondary-button" type="button" disabled>Clear legacy data</button>
       </div>
       <div class="storage-option">
-        <div><strong>Downloads and built maps</strong><p>Keep verified routes and saved positions.</p></div>
-        <button id="clearMapsButton" class="secondary-button" type="button" disabled>Clear maps</button>
-      </div>
-      <div class="storage-option">
-        <div><strong>All offline road data</strong><p>Also remove routes and saved vehicle positions.</p></div>
+        <div><strong>All offline road data</strong><p>Remove routes and vehicle positions. Keep simulator settings.</p></div>
         <button id="clearAllRoadsButton" class="secondary-button" type="button" disabled>Clear all</button>
       </div>
       <p id="storageFeedback" role="status"></p>
@@ -335,7 +332,7 @@
               <input id="longitudeInput" type="number" min="-180" max="180" step="0.000001" required>
             </label>
           </div>
-          <p class="form-help">This point centers synthetic routes, or the single-region route library in real-road mode.</p>
+          <p class="form-help">These coordinates set the center of the simulation area.</p>
           <div class="form-divider"></div>
           <div class="form-grid">
             <label>
@@ -355,24 +352,10 @@
             </label>
           </div>
           <p id="roadSaveHint" class="road-save-hint" hidden></p>
-          <label id="roadRegionalOption" class="road-gate-label" hidden>
-            <input id="roadRegionalInput" type="checkbox">
-            Use a full regional map for this build if routes are missing. This can download several GB.
-          </label>
           <label class="road-region-label" for="roadRegionsInput">Optional multiple regions (JSON array)</label>
           <textarea id="roadRegionsInput" rows="3" spellcheck="false" placeholder='[{"id":"north","centerLatitude":28.7,"centerLongitude":77.2,"radiusKm":50,"fleetWeight":0.5}, ...]'></textarea>
           <label class="road-gate-label"><input id="roadDiversityGateInput" type="checkbox" checked> Require route diversity and continuous motion for the configured fleet</label>
-          <p class="form-help">Leave blank for one region centered on the base coordinate. Multiple region weights must sum to 1. Road positions are played only from verified local geometry. Map data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.</p>
-          <div id="roadMaintenanceDetails" hidden>
-            <div id="roadControls" class="road-controls">
-              <div class="road-heading"><strong>Route library</strong><span id="roadReadiness">No pack selected</span></div>
-              <p id="roadCoverage" class="field-hint">Checking local roads…</p>
-              <label class="field-label" for="routePackSelect">Prepared route packs</label>
-              <select id="routePackSelect" multiple size="3" aria-describedby="roadCoverage"></select>
-              <p id="roadSetupHelp" class="road-setup-help" role="status" aria-live="polite"></p>
-              <p id="roadSourceNote" class="field-hint"></p>
-            </div>
-          </div>
+          <p class="form-help">Leave blank to use the base coordinates. Multiple region weights must sum to 1. Road data © <a href="https://www.openstreetmap.org/copyright">OpenStreetMap contributors</a>.</p>
           <div class="form-divider"></div>
           <div class="form-grid">
             <label>

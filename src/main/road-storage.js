@@ -2,7 +2,13 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { regionKey } = require('../road/bundled-graph-manager');
+const { createHash } = require('node:crypto');
+const { MAX_MANIFEST_BYTES } = require('../road/route-pack-store');
+
+// Only legacy cleanup needs to match v1 graph bindings to saved areas.
+function regionKey({ id, centerLatitude, centerLongitude, radiusKm }) {
+  return createHash('sha256').update(JSON.stringify([id, centerLatitude, centerLongitude, radiusKm])).digest('hex');
+}
 
 const ROOTS = ['road-engine', 'road-routes', 'road-vehicle-state'];
 const MAX_AREAS = 12;
@@ -100,7 +106,7 @@ async function describeAreas(inventory, metadata) {
   const graphs = new Map();
   let budget = MAX_METADATA_BYTES;
   for (const { file, size, type } of metadata.sort((a, b) => b.time - a.time)) {
-    if (size > budget || size > (type === 'route' ? 2_000_000 : 16_384)) {
+    if (size > budget || size > (type === 'route' ? MAX_MANIFEST_BYTES : 16_384)) {
       inventory.areasTruncated = true;
       continue;
     }
@@ -217,4 +223,4 @@ async function clearRoadStorage(userDataDirectory, scope) {
   return inspectRoadStorage(root);
 }
 
-module.exports = { inspectRoadStorage, clearRoadStorage };
+module.exports = { inspectRoadStorage, clearRoadStorage, regionKey };

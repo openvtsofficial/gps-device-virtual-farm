@@ -170,8 +170,9 @@ class ProviderBudget {
       return result;
     } catch (error) {
       if (error.name === 'AbortError') throw error;
-      if (error.status === 429) {
-        state.cooldownUntilMs = Math.max(state.cooldownUntilMs, this.now() + Math.max(15 * 60_000, error.retryAfterMs || 0));
+      if (error.status === 429 || error.retryAfterMs > 0) {
+        state.cooldownUntilMs = Math.max(state.cooldownUntilMs,
+          this.now() + Math.max(error.status === 429 ? 15 * 60_000 : 0, error.retryAfterMs || 0));
       } else if (!Number.isInteger(error.status) || error.status >= 500) {
         state.consecutiveFailures = (state.consecutiveFailures || 0) + 1;
         if (state.consecutiveFailures >= 3) {

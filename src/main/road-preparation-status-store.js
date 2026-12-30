@@ -14,14 +14,15 @@ const NUMBER_FIELDS = ['routeCount', 'savedRouteCount', 'targetRouteCount', 'min
   'retryAttempt', 'maxRetryAttempts'];
 const STRING_FIELDS = ['status', 'stage', 'phase', 'reason', 'statusDetail'];
 
-function preparationScope(config, targetRouteCount = 2000) {
+function preparationScope(config, targetRouteCount = 0) {
   const regions = config?.road?.regions;
   if (!Array.isArray(regions) || regions.length === 0 ||
       typeof config.scenarioSeed !== 'string' ||
       !Number.isInteger(targetRouteCount) || targetRouteCount < 0 || targetRouteCount > 2500) {
     throw new Error('Invalid road preparation status scope');
   }
-  const identity = { seed: config.scenarioSeed, targetRouteCount,
+  const identity = { roadsOnly: true, seed: config.scenarioSeed, targetRouteCount, devices: config.deviceCount,
+    diversity: config.road.requireEnterpriseDiversityGate,
     regions: regions.map(({ id, centerLatitude, centerLongitude, radiusKm, fleetWeight }) =>
       [id, centerLatitude, centerLongitude, radiusKm, fleetWeight]) };
   return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
@@ -75,6 +76,15 @@ function normalizeStatus(status) {
     throw new Error('Invalid road preparation status');
   }
   const normalized = { state: status.state };
+  if (status.sampleCursor !== undefined) {
+    const { nextRegion, visits } = status.sampleCursor;
+    if (!Array.isArray(visits) || visits.length < 1 || visits.length > 8 ||
+        visits.some(v => !Number.isSafeInteger(v) || v < 0 || v >= 63) ||
+        !Number.isInteger(nextRegion) || nextRegion < 0 || nextRegion >= visits.length) {
+      throw new Error('Invalid road sampling cursor');
+    }
+    normalized.sampleCursor = { nextRegion, visits: [...visits] };
+  }
   for (const field of NUMBER_FIELDS) {
     const value = status[field];
     if (value === undefined || value === null) continue;

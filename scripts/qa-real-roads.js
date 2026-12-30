@@ -1,14 +1,14 @@
 'use strict';
 
 // Opt-in live test. Nothing here reads the desktop profile or connects to a
-// configured tracking server. Only the public Delhi road extract needs HTTPS.
+// configured tracking server. Only public Delhi street samples need HTTPS.
 const assert = require('node:assert/strict');
 const net = require('node:net');
 const path = require('node:path');
 const { once } = require('node:events');
 const { setTimeout: delay } = require('node:timers/promises');
-const { BundledGraphManager } = require('../src/road/bundled-graph-manager');
-const { BundledValhallaProvider } = require('../src/road/bundled-valhalla-provider');
+const { RoadPreparationJob } = require('../src/main/road-preparation-job');
+const { inspectRoadStorage } = require('../src/main/road-storage');
 const { RoutePackStore } = require('../src/road/route-pack-store');
 const { RoutePreparationCoordinator } = require('../src/road/route-preparation-coordinator');
 const { SimulatorController } = require('../src/main/simulator-controller');
@@ -18,46 +18,33 @@ const { distanceMeters } = require('../src/road/route-validator');
 const { decodeLocation, distanceToRouteMeters } = require('../tests/road-fixture');
 
 async function run() {
-  const root = path.resolve(__dirname, '../.runtime/qa-real-roads');
+  const radiusKm = Number(process.argv[2] || 5);
+  const root = path.resolve(__dirname, '../.runtime/qa-road-samples-v2-' + radiusKm);
   const config = validateConfig({ movementMode: 'real-road', host: '127.0.0.1',
-    deviceCount: 100, baseLatitude: 28.6139, baseLongitude: 77.209, road: { radiusKm: 5 } });
+    deviceCount: 100, baseLatitude: 28.6139, baseLongitude: 77.209, road: { radiusKm } });
   const { regions } = config.road;
-  const paths = { rootDir: path.join(root, 'road-engine'),
-    runtimeDir: path.resolve(__dirname, '../vendor/valhalla/runtime'),
-    clipperDir: path.resolve(__dirname, '../vendor/osmium/runtime') };
-  const manager = new BundledGraphManager(paths);
-  const provider = new BundledValhallaProvider({
-    resolveGraph: (...args) => manager.resolveGraph(...args),
-    readHealth: (...args) => manager.readHealth(...args)
-  });
-  const store = new RoutePackStore(path.join(root, 'road-routes'));
+  const rootDir = path.join(root, 'road-routes');
+  const store = new RoutePackStore(rootDir);
+  let received = 0;
   const started = Date.now();
-  const signal = AbortSignal.timeout(180_000);
-  await manager.ensureGraphs(regions, { signal, onProgress: (event) => {
-    if (event.phase !== 'download' || !event.bytes) console.log(event.message);
-  } });
-  const coordinator = new RoutePreparationCoordinator({ store, provider });
-  await provider.startSession({ signal });
-  let result;
-  try {
-    result = await coordinator.prepare({ regions, seed: config.scenarioSeed,
-      requestedMoving: 25, requestedParked: 75, requireContinuousMotion: true,
-      targetRouteCount: 2000, stopAtUsableRouteCount: true, maxRequests: 4000, signal,
-      onProgress: (event) => {
-        if (event.phase === 'blocked' || event.phase === 'rejected') console.log(event.reason);
-      } });
-  } finally { await provider.stopSession(); }
-  console.log({ status: result.status, routes: result.routeCount, attempts: result.attempts,
-    preparationMs: Date.now() - started, deficits: result.coverage.deficits });
-  assert.ok(result.coverage.ready);
-  const noNetwork = () => assert.fail('Warm start tried to download the map again');
-  await new BundledGraphManager({ ...paths, loadIndex: noNetwork, downloadNearby: noNetwork,
-    downloadExtract: noNetwork, buildGraph: noNetwork }).ensureGraphs(regions);
+  const result = await new RoadPreparationJob({ rootDir, config, onProgress: event => {
+    if (event.phase === 'downloaded') received += event.transfer.bytes;
+  } }).done;
+  assert.ok(result.coverage?.ready, result.statusDetail || result.status);
+  const storage = await inspectRoadStorage(root);
+  assert.equal(storage.maps.files + storage.downloads.files, 0);
+  console.log({ routes: result.routeCount, attempts: result.attempts, preparationMs: Date.now() - started,
+    receivedBytes: received, routeBytes: storage.routes.bytes, zones: result.coverage.coveredZoneCount });
   config.road.selectedRoutePackDigests = result.packDigests;
+  const noNetwork = () => assert.fail('Warm start tried to download more streets');
+  const warm = await new RoutePreparationCoordinator({ store, fetchSamples: noNetwork }).prepare({
+    regions, seed: config.scenarioSeed, requestedMoving: 25, requestedParked: 75,
+    selectedDigests: result.packDigests, requireContinuousMotion: true });
+  assert.deepEqual(warm.packDigests, result.packDigests);
   const { routes } = await store.loadPack(result.packDigests[0]);
   const center = { latitude: config.baseLatitude, longitude: config.baseLongitude };
   assert.ok(routes.every((route) => route.closedLoop &&
-    route.points.every((point) => distanceMeters(point, center) <= 5000)));
+    route.points.every((point) => distanceMeters(point, center) <= radiusKm * 1000)));
   const controller = new SimulatorController();
   const records = [];
   const server = net.createServer((socket) => {

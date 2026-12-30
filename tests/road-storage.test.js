@@ -5,7 +5,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const test = require('node:test');
 const { inspectRoadStorage, clearRoadStorage } = require('../src/main/road-storage');
-const { regionKey } = require('../src/road/bundled-graph-manager');
+const { regionKey } = require('../src/main/road-storage');
 
 async function fixture(t) {
   const base = path.resolve(__dirname, '..', '.runtime', 'tests');

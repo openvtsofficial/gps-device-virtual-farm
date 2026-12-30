@@ -109,7 +109,8 @@ function evaluateCoverage(packs, { regions, movingDevices = 0, parkedDevices = 0
   }
   // Regions may overlap geographically. The allocator reserves stationary
   // coordinates globally, so its preflight must also count across all packs.
-  const parkedPositionCapacity = parkedDevices > 0 &&
+  const parkedPositionCapacity = regionResults.length === 1 && regionResults[0].requestedParked === parkedDevices
+    ? regionResults[0].parkedPositionCapacity : parkedDevices > 0 &&
     regionResults.every((region) => region.parkedAnchorCount > 0)
     ? parkedCapacity(matchingPacks, routeList, parkedDevices) : 0;
   if (parkedPositionCapacity < parkedDevices) {
